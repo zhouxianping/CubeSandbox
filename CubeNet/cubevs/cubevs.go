@@ -44,6 +44,10 @@ type Params struct {
 	L7MarkHTTP  uint32
 	L7MarkHTTPS uint32
 	L7MarkMask  uint32
+	// MMDSHostPort is the TCP port of the host-side metadata service on
+	// Cubegw0IP. Guest connections to 169.254.169.254:80 are rewritten to it.
+	// Zero disables the interception.
+	MMDSHostPort uint16
 }
 
 // TAPDevice contains info about a TAP device.
@@ -294,6 +298,7 @@ const (
 	globalNameCubeL7MarkHTTP       = "cube_l7_mark_http"
 	globalNameCubeL7MarkHTTPS      = "cube_l7_mark_https"
 	globalNameCubeL7MarkMask       = "cube_l7_mark_mask"
+	globalNameMMDSHostPort         = "mmds_host_port"
 	// for TC.
 	tcFlagDirectAction        = 1
 	tcFilterHandle            = 1

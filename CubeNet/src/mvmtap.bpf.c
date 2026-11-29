@@ -18,6 +18,7 @@
 #include "tcp_reset.h"
 #include "udp.h"
 #include "dns_query.h"
+#include "mmds.h"
 
 /*
  * Handle ARP request and send ARP reply
@@ -1147,6 +1148,17 @@ int from_cube(struct __sk_buff *skb)
 		update_metrics(mvm_meta->ip, skb->len, SANDBOX_METRIC_EGRESS,
 			      SANDBOX_METRIC_DROP);
 		return TC_ACT_SHOT;
+	}
+
+	/* The metadata service is reachable regardless of egress policy. */
+	if (daddr == MMDS_IP && proto == IPPROTO_TCP) {
+		ret = mmds_from_guest(skb);
+		if (ret != MMDS_PASS) {
+			update_metrics(vm_ip, skb->len, SANDBOX_METRIC_EGRESS,
+				      ret == TC_ACT_SHOT ? SANDBOX_METRIC_DROP :
+							   SANDBOX_METRIC_FORWARDED);
+			return ret;
+		}
 	}
 
 	if (daddr == mvm_gateway_ip) {

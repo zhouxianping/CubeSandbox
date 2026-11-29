@@ -9,6 +9,7 @@
 #include "cubevs.h"
 #include "map.h"
 #include "metrics.h"
+#include "mmds.h"
 #include "nat.h"
 #include "skb.h"
 #include "tcp.h"
@@ -107,14 +108,26 @@ int from_envoy(struct __sk_buff *skb)
 
 	/* Keep IP_TRANSPARENT proxy replies sourced from the original remote IP.
 	 * Only gateway-originated overlay traffic needs to be SNATed to the
-	 * sandbox gateway address.
+	 * sandbox gateway address; MMDS replies are sourced from 169.254.169.254.
 	 */
 	if (l3->saddr == cubegw0_ip) {
-		err = snat(skb, l3, mvm_gateway_ip);
-		if (err) {
+		err = mmds_to_guest(skb);
+		if (err < 0) {
 			update_metrics(daddr, skb->len, SANDBOX_METRIC_INGRESS,
 				      SANDBOX_METRIC_DROP);
 			return TC_ACT_SHOT;
+		}
+		if (!err) {
+			/* mmds_to_guest() may have re-pulled the skb. */
+			ret = pull_headers(skb, &l2, &l3);
+			if (ret != TC_ACT_OK)
+				return ret;
+			err = snat(skb, l3, mvm_gateway_ip);
+			if (err) {
+				update_metrics(daddr, skb->len, SANDBOX_METRIC_INGRESS,
+					      SANDBOX_METRIC_DROP);
+				return TC_ACT_SHOT;
+			}
 		}
 	}
 

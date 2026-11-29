@@ -296,6 +296,7 @@ func initCubeVS(cfg Config, device *systemnet.HostDevice, cubeDev *systemnet.Cub
 		NodeIPMask:          device.IPMask,
 		NodeMacAddr:         device.Mac,
 		NodeGatewayMacAddr:  device.GatewayMac,
+		MMDSHostPort:        cubevs.MMDSHostPort,
 	}
 	if err := loadL7MarksConfig(&params); err != nil {
 		return nil, err

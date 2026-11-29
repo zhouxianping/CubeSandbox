@@ -164,6 +164,10 @@ const volatile __u32 cubegw0_ifindex    = 216;
 const volatile __u32 cubegw0_macaddr_p1 = 0xcf6f9020;	/* 20:90:6f:cf:cf:cf */
 const volatile __u16 cubegw0_macaddr_p2 = 0xcfcf;
 
+/* TCP port (network byte order) of the host-side MMDS endpoint on cubegw0_ip.
+ * 0 disables MMDS interception (see mmds.h). */
+const volatile __u16 mmds_host_port     = 0;
+
 /* L2 rewrite and redirect flags for ordinary egress traffic.
  * direct mode: src=node MAC, dst=node gateway MAC, redirect flags=0.
  * custom mode: src=MVM MAC, dst=cube-router MAC, redirect flags=BPF_F_INGRESS.

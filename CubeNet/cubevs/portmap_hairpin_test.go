@@ -65,10 +65,20 @@ type portmapTestEnv struct {
 
 func loadPortmapTestEnv(t *testing.T) *portmapTestEnv {
 	t.Helper()
+	return loadPortmapTestEnvWith(t, nil)
+}
+
+// loadPortmapTestEnvWith lets a test adjust the spec (e.g. rewrite .rodata
+// constants) before the collection is loaded.
+func loadPortmapTestEnvWith(t *testing.T, mutate func(*testing.T, *ebpf.CollectionSpec)) *portmapTestEnv {
+	t.Helper()
 
 	spec, err := loadPortmap()
 	if err != nil {
 		t.Fatalf("load portmap test spec: %v", err)
+	}
+	if mutate != nil {
+		mutate(t, spec)
 	}
 	allowSpec := spec.Maps["allow_out_v3"]
 	denySpec := spec.Maps["deny_out"]

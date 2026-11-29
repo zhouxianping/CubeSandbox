@@ -87,6 +87,9 @@ func rewriteConstants(vars map[string]*ebpf.VariableSpec, params Params) error {
 	err = errors.Join(err, vars[globalNameCubegw0Ifindex].Set(params.Cubegw0Ifindex))
 	err = errors.Join(err, vars[globalNameCubegw0MacaddrP1].Set(hardwareAddrToUint32(params.Cubegw0MacAddr)))
 	err = errors.Join(err, vars[globalNameCubegw0MacaddrP2].Set(hardwareAddrToUint16(params.Cubegw0MacAddr)))
+	if v := vars[globalNameMMDSHostPort]; v != nil {
+		err = errors.Join(err, v.Set(htons(params.MMDSHostPort)))
+	}
 	if v := vars[globalNameEgressSMacaddrP1]; v != nil {
 		err = errors.Join(err, v.Set(hardwareAddrToUint32(params.EgressSrcMacAddr)))
 	}
