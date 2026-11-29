@@ -203,6 +203,23 @@ type fakeServiceCM struct {
 	rollbackErr        error
 	listTemplatesResp  json.RawMessage
 	listTemplatesErr   error
+	// envd access tokens returned by GetSandbox, keyed by sandbox ID; a
+	// sandbox not in the map is reported with no token.
+	envdTokens    map[string]string
+	getSandboxErr error
+}
+
+func (f *fakeServiceCM) GetSandbox(_ context.Context, sandboxID, _ string) (json.RawMessage, error) {
+	if f.getSandboxErr != nil {
+		return nil, f.getSandboxErr
+	}
+	return json.Marshal(map[string]interface{}{
+		"ret": map[string]interface{}{"ret_code": 200},
+		"data": []map[string]interface{}{{
+			"sandbox_id":        sandboxID,
+			"envd_access_token": f.envdTokens[sandboxID],
+		}},
+	})
 }
 
 func (f *fakeServiceCM) CreateSandbox(ctx context.Context, body interface{}) (json.RawMessage, error) {
@@ -258,16 +275,16 @@ func newTestService(s AgentStore, cm *fakeServiceCM) *AgentHubService {
 		Store:      s,
 		CM:         cm,
 		envdClient: nil,
-		applyFn: func(_ context.Context, _ *http.Client, _ string, _ string, _ *LLMRuntimePlan, _ *OpenclawApplyOptions) (*CommandOutput, error) {
+		applyFn: func(_ context.Context, _ *http.Client, _ string, _ string, _ string, _ *LLMRuntimePlan, _ *OpenclawApplyOptions) (*CommandOutput, error) {
 			return &CommandOutput{ExitCode: 0, Stdout: "applied", Stderr: ""}, nil
 		},
-		resolveGatewayFn: func(_ context.Context, _ *http.Client, _ string, _ string, _ string, fallback string) string {
+		resolveGatewayFn: func(_ context.Context, _ *http.Client, _ string, _ string, _ string, _ string, fallback string) string {
 			return fallback
 		},
-		restartFn: func(_ *store.AgentInstance) (*CommandOutput, error) {
+		restartFn: func(_ *store.AgentInstance, _ string) (*CommandOutput, error) {
 			return &CommandOutput{ExitCode: 0}, nil
 		},
-		upgradeFn: func(_ *store.AgentInstance) (*CommandOutput, error) {
+		upgradeFn: func(_ *store.AgentInstance, _ string) (*CommandOutput, error) {
 			return &CommandOutput{ExitCode: 0}, nil
 		},
 	}
@@ -980,7 +997,7 @@ func TestCreateInstance_ApplyFailureCompensates(t *testing.T) {
 	}
 	svc := newTestService(st, cm)
 	// Override applyFn to fail.
-	svc.applyFn = func(_ context.Context, _ *http.Client, _ string, _ string, _ *LLMRuntimePlan, _ *OpenclawApplyOptions) (*CommandOutput, error) {
+	svc.applyFn = func(_ context.Context, _ *http.Client, _ string, _ string, _ string, _ *LLMRuntimePlan, _ *OpenclawApplyOptions) (*CommandOutput, error) {
 		return nil, errors.New("envd unreachable")
 	}
 
@@ -1186,7 +1203,7 @@ func TestCloneAgent_ApplyFailureCompensates(t *testing.T) {
 		},
 	}
 	svc := newTestService(st, cm)
-	svc.applyFn = func(_ context.Context, _ *http.Client, _ string, _ string, _ *LLMRuntimePlan, _ *OpenclawApplyOptions) (*CommandOutput, error) {
+	svc.applyFn = func(_ context.Context, _ *http.Client, _ string, _ string, _ string, _ *LLMRuntimePlan, _ *OpenclawApplyOptions) (*CommandOutput, error) {
 		return nil, errors.New("envd unreachable")
 	}
 

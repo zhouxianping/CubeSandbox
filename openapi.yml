@@ -2854,6 +2854,9 @@ components:
           type:
           - string
           - 'null'
+          description: |-
+            Per-sandbox envd access token, sent to envd as `X-Access-Token`.
+            Omitted for sandboxes created before tokens were issued.
         envdVersion:
           type: string
         sandboxID:
@@ -2928,6 +2931,9 @@ components:
           type:
           - string
           - 'null'
+          description: |-
+            Per-sandbox envd access token, sent to envd as `X-Access-Token`.
+            Omitted for sandboxes created before tokens were issued.
         envdVersion:
           type: string
         errorReason:

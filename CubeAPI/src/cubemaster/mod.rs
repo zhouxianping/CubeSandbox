@@ -1153,6 +1153,10 @@ pub struct CreateSandboxResponse {
     /// allowPublicTraffic = false. Empty/None otherwise.
     #[serde(default)]
     pub traffic_access_token: Option<String>,
+    /// Per-sandbox envd access token (X-Access-Token). Set on every
+    /// successful create.
+    #[serde(default)]
+    pub envd_access_token: Option<String>,
     pub ret: RetCode,
     /// Generic extension metadata echoed by CubeMaster on success (e.g. the
     /// collected envd version). Not surfaced wholesale to the external API.
@@ -1382,6 +1386,9 @@ pub struct GetSandboxDataItem {
     pub exposed_port_mode: String,
     #[serde(default)]
     pub exposed_port_host_port: i32,
+    /// envd access token; CubeMaster fills it only for single-sandbox info.
+    #[serde(default)]
+    pub envd_access_token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1436,6 +1443,7 @@ pub struct SandboxDetail {
     pub auto_resume: Option<bool>,
     pub cube_network_config: Option<CubeNetworkConfig>,
     pub end_at_status: Option<String>,
+    pub envd_access_token: Option<String>,
 }
 
 fn parse_cpu_millicores(s: &str) -> i32 {
@@ -1679,6 +1687,7 @@ impl GetSandboxResponse {
             auto_resume: item.auto_resume,
             cube_network_config: item.cube_network_config,
             end_at_status: item.end_at_status,
+            envd_access_token: item.envd_access_token.filter(|t| !t.is_empty()),
         })
     }
 }
@@ -2110,6 +2119,9 @@ pub struct ForkSandbox {
     /// not publicly reachable (`allowPublicTraffic=false`).
     #[serde(default)]
     pub traffic_access_token: Option<String>,
+    /// Per-sandbox envd access token of the derived sandbox.
+    #[serde(default)]
+    pub envd_access_token: Option<String>,
     /// Generic extension metadata echoed by CubeMaster (may carry envd version).
     #[serde(default)]
     pub ext_info: HashMap<String, String>,

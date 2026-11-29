@@ -30,8 +30,15 @@ type fakeCMHandler struct {
 func (f *fakeCMHandler) ListSandboxes(ctx context.Context) (json.RawMessage, error) {
 	return nil, errMethodNotConfigured("ListSandboxes")
 }
+
+// GetSandbox reports every sandbox as existing without an envd access token,
+// so AgentHub flows that look the token up before calling envd proceed as
+// they did for sandboxes created before tokens were issued.
 func (f *fakeCMHandler) GetSandbox(ctx context.Context, sandboxID, instanceType string) (json.RawMessage, error) {
-	return nil, errMethodNotConfigured("GetSandbox")
+	return json.Marshal(map[string]interface{}{
+		"ret":  map[string]interface{}{"ret_code": 200},
+		"data": []map[string]interface{}{{"sandbox_id": sandboxID}},
+	})
 }
 func (f *fakeCMHandler) CreateSandbox(ctx context.Context, body interface{}) (json.RawMessage, error) {
 	cubemaster.EnsureRequestID(ctx, body)

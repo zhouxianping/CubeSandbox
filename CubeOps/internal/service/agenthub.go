@@ -37,6 +37,7 @@ type CubeMasterClient interface {
 	CreateSnapshot(ctx context.Context, body interface{}) (json.RawMessage, error)
 	DeleteSnapshot(ctx context.Context, snapshotID string) (json.RawMessage, error)
 	RollbackSandbox(ctx context.Context, sandboxID string, body interface{}) (json.RawMessage, error)
+	GetSandbox(ctx context.Context, sandboxID, instanceType string) (json.RawMessage, error)
 }
 
 // SDKInstanceType is the CubeMaster instance_type used for AgentHub sandboxes.
@@ -182,16 +183,16 @@ var _ AgentStore = (*store.Store)(nil)
 
 // applyOpenclawFn is the signature of ApplyOpenclawRuntime. Declared as a
 // type so AgentHubService can hold it as an injectable field.
-type applyOpenclawFn func(ctx context.Context, httpClient *http.Client, sandboxID, domain string, plan *LLMRuntimePlan, opts *OpenclawApplyOptions) (*CommandOutput, error)
+type applyOpenclawFn func(ctx context.Context, httpClient *http.Client, sandboxID, domain, envdToken string, plan *LLMRuntimePlan, opts *OpenclawApplyOptions) (*CommandOutput, error)
 
 // resolveGatewayFn is the signature of ResolveGatewayToken.
-type resolveGatewayFn func(ctx context.Context, httpClient *http.Client, sandboxID, domain, hostStatePath, fallbackToken string) string
+type resolveGatewayFn func(ctx context.Context, httpClient *http.Client, sandboxID, domain, envdToken, hostStatePath, fallbackToken string) string
 
 // restartOpenclawFn is the signature of RestartOpenclawForInstance.
-type restartOpenclawFn func(inst *store.AgentInstance) (*CommandOutput, error)
+type restartOpenclawFn func(inst *store.AgentInstance, envdToken string) (*CommandOutput, error)
 
 // upgradeOpenclawFn is the signature of UpgradeOpenclawForInstance.
-type upgradeOpenclawFn func(inst *store.AgentInstance) (*CommandOutput, error)
+type upgradeOpenclawFn func(inst *store.AgentInstance, envdToken string) (*CommandOutput, error)
 
 // ── AgentHubService ─────────────────────────────────────────────────────────
 
@@ -810,13 +811,18 @@ func (s *AgentHubService) CreateInstance(ctx context.Context, req CreateInstance
 			GatewayToken: generatedToken,
 		}
 	}
-	applyOutput, err := s.applyFn(ctx, s.envdClient, sandboxID, domain, plan, applyOpts)
+	envdToken, err := s.envdAccessToken(ctx, sandboxID)
+	if err != nil {
+		s.CompensateDeleteSandbox(ctx, sandboxID, "envd_access_token")
+		return nil, NewBadGateway(err.Error())
+	}
+	applyOutput, err := s.applyFn(ctx, s.envdClient, sandboxID, domain, envdToken, plan, applyOpts)
 	if err != nil {
 		s.CompensateDeleteSandbox(ctx, sandboxID, "apply_openclaw")
 		return nil, NewBadGateway("failed to apply OpenClaw config: " + err.Error())
 	}
 
-	gatewayToken := s.resolveGatewayFn(ctx, s.envdClient, sandboxID, domain, openclawStatePath, generatedToken)
+	gatewayToken := s.resolveGatewayFn(ctx, s.envdClient, sandboxID, domain, envdToken, openclawStatePath, generatedToken)
 
 	// --- Build instance record ---
 	bots := []string{}
@@ -934,7 +940,11 @@ func (s *AgentHubService) RestartAgent(ctx context.Context, agentID string) (*Re
 	if inst == nil {
 		return nil, NewNotFound("instance not found")
 	}
-	output, err := s.restartFn(inst)
+	envdToken, err := s.envdAccessToken(ctx, inst.SandboxID)
+	if err != nil {
+		return nil, NewBadGateway(err.Error())
+	}
+	output, err := s.restartFn(inst, envdToken)
 	if err != nil {
 		return nil, NewBadGateway("failed to restart: " + err.Error())
 	}
@@ -950,7 +960,11 @@ func (s *AgentHubService) UpgradeAgent(ctx context.Context, agentID string) (*Re
 	if inst == nil {
 		return nil, NewNotFound("instance not found")
 	}
-	output, err := s.upgradeFn(inst)
+	envdToken, err := s.envdAccessToken(ctx, inst.SandboxID)
+	if err != nil {
+		return nil, NewBadGateway(err.Error())
+	}
+	output, err := s.upgradeFn(inst, envdToken)
 	if err != nil {
 		return nil, NewBadGateway("failed to upgrade: " + err.Error())
 	}
@@ -1049,7 +1063,11 @@ func (s *AgentHubService) UpdateWecomConfig(ctx context.Context, agentID, botID,
 			BotID:          botID,
 			BotSecret:      botSecret,
 		}
-		if _, err := s.applyFn(ctx, s.envdClient, inst.SandboxID, domain, plan, applyOpts); err != nil {
+		envdToken, err := s.envdAccessToken(ctx, inst.SandboxID)
+		if err != nil {
+			return nil, NewBadGateway(err.Error())
+		}
+		if _, err := s.applyFn(ctx, s.envdClient, inst.SandboxID, domain, envdToken, plan, applyOpts); err != nil {
 			logging.G(ctx).Errorf("UpdateWecomConfig: failed to apply to running agent: err=%q", err.Error())
 			return nil, NewBadGateway("failed to apply WeCom config to running agent: " + err.Error())
 		}
@@ -1272,7 +1290,11 @@ func (s *AgentHubService) RollbackAgent(ctx context.Context, agentID, snapshotID
 		if err := CopyOpenclawStateDir(*snap.OpenclawStateSnapshotPath, *inst.OpenclawStatePath); err != nil {
 			return NewInternal("failed to restore OpenClaw state: " + err.Error())
 		}
-		output, restartErr := s.restartFn(inst)
+		envdToken, err := s.envdAccessToken(ctx, inst.SandboxID)
+		if err != nil {
+			return NewBadGateway(err.Error())
+		}
+		output, restartErr := s.restartFn(inst, envdToken)
 		if restartErr != nil || output.ExitCode != 0 {
 			errMsg := "unknown error"
 			if restartErr != nil {
@@ -1317,8 +1339,13 @@ func (s *AgentHubService) RecoverAgent(ctx context.Context, agentID string) (*Re
 		return nil, NewNotFound("instance not found")
 	}
 
+	envdToken, err := s.envdAccessToken(ctx, inst.SandboxID)
+	if err != nil {
+		return nil, NewBadGateway(err.Error())
+	}
+
 	// Step 1: plain restart.
-	output, err := s.restartFn(inst)
+	output, err := s.restartFn(inst, envdToken)
 	if err == nil && output.ExitCode == 0 {
 		_ = s.Store.UpdateInstanceStatus(ctx, agentID, "running")
 		_ = s.Store.RecordOperation(ctx, agentID, inst.SandboxID, "recover", "succeeded", "")
@@ -1376,8 +1403,9 @@ func (s *AgentHubService) RecoverAgent(ctx context.Context, agentID string) (*Re
 		}
 	}
 
-	// Step 4: restart OpenClaw again after rollback.
-	output, err = s.restartFn(inst)
+	// Step 4: restart OpenClaw again after rollback. The sandbox keeps its ID
+	// and therefore its envd access token.
+	output, err = s.restartFn(inst, envdToken)
 	if err != nil || output.ExitCode != 0 {
 		postErr := restartErr
 		if err != nil {
@@ -1540,6 +1568,27 @@ func (s *AgentHubService) CloneAgent(ctx context.Context, req CloneAgentRequest)
 	envPort := ResolveEnvPortFromInstance(inst.EnvURL)
 	envURL := EnvURL(envPort, sbResult.SandboxID, inst.Domain)
 
+	// killClone drops the half-built clone when its runtime cannot be set up.
+	killClone := func() {
+		if _, derr := s.CM.DeleteSandbox(ctx, map[string]interface{}{
+			"sandbox_id":    sbResult.SandboxID,
+			"instance_type": SDKInstanceType,
+		}); derr != nil {
+			logging.G(ctx).Warnf("CloneAgent: best-effort delete failed: sandboxID=%q err=%q", sbResult.SandboxID, derr.Error())
+		}
+		if cloneOpenclawStatePath != "" {
+			_ = os.RemoveAll(cloneOpenclawStatePath)
+		}
+	}
+
+	// The clone is a new sandbox with its own envd access token.
+	cloneEnvdToken, err := s.envdAccessToken(ctx, sbResult.SandboxID)
+	if err != nil {
+		logging.G(ctx).Errorf("CloneAgent: killing clone sandbox: agentID=%q sandboxID=%q err=%q", agentID, sbResult.SandboxID, err.Error())
+		killClone()
+		return nil, NewBadGateway(err.Error())
+	}
+
 	// --- Apply OpenClaw runtime ---
 	cloneLLMCfg, err := ResolveLLMConfig(ctx, s.Store)
 	if err != nil {
@@ -1565,18 +1614,10 @@ func (s *AgentHubService) CloneAgent(ctx context.Context, req CloneAgentRequest)
 			}
 		}
 
-		applyOutput, applyErr := s.applyFn(ctx, s.envdClient, sbResult.SandboxID, inst.Domain, clonePlan, cloneOpts)
+		applyOutput, applyErr := s.applyFn(ctx, s.envdClient, sbResult.SandboxID, inst.Domain, cloneEnvdToken, clonePlan, cloneOpts)
 		if applyErr != nil {
 			logging.G(ctx).Errorf("CloneAgent: failed to apply OpenClaw config, killing clone sandbox: agentID=%q sandboxID=%q err=%q", agentID, sbResult.SandboxID, applyErr.Error())
-			if _, derr := s.CM.DeleteSandbox(ctx, map[string]interface{}{
-				"sandbox_id":    sbResult.SandboxID,
-				"instance_type": SDKInstanceType,
-			}); derr != nil {
-				logging.G(ctx).Warnf("CloneAgent: best-effort delete failed: sandboxID=%q err=%q", sbResult.SandboxID, derr.Error())
-			}
-			if cloneOpenclawStatePath != "" {
-				_ = os.RemoveAll(cloneOpenclawStatePath)
-			}
+			killClone()
 			return nil, NewBadGateway("failed to apply OpenClaw config: " + applyErr.Error())
 		}
 		_ = applyOutput
@@ -1588,7 +1629,7 @@ func (s *AgentHubService) CloneAgent(ctx context.Context, req CloneAgentRequest)
 	if fallbackToken == "" {
 		fallbackToken = inst.GatewayToken
 	}
-	cloneGatewayToken = s.resolveGatewayFn(ctx, s.envdClient, sbResult.SandboxID, inst.Domain, cloneOpenclawStatePath, fallbackToken)
+	cloneGatewayToken = s.resolveGatewayFn(ctx, s.envdClient, sbResult.SandboxID, inst.Domain, cloneEnvdToken, cloneOpenclawStatePath, fallbackToken)
 	if cloneGatewayToken != "" {
 		gatewayURL = gatewayURL + "#token=" + cloneGatewayToken
 	}

@@ -73,13 +73,13 @@ var (
 // runEnvdCommand is kept as a thin wrapper so any future handler code that
 // needs to run an envd command can do so without importing the service
 // package's http.Client plumbing.
-func runEnvdCommand(httpClient *http.Client, sandboxID, domain string, req map[string]interface{}) (*CommandOutput, error) {
-	return service.RunEnvdCommand(httpClient, sandboxID, domain, req)
+func runEnvdCommand(httpClient *http.Client, sandboxID, domain, accessToken string, req map[string]interface{}) (*CommandOutput, error) {
+	return service.RunEnvdCommand(httpClient, sandboxID, domain, accessToken, req)
 }
 
 // Compile-time assertion that store.AgentInstance is still the type we pass
 // to the restart/upgrade helpers (catches accidental drift if store is
 // refactored later).
 var _ = func(inst *store.AgentInstance) (*CommandOutput, error) {
-	return restartOpenclawForInstance(inst)
+	return restartOpenclawForInstance(inst, "")
 }

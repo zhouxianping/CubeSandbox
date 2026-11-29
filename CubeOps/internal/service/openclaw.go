@@ -35,10 +35,13 @@ import (
 // ── envd command execution ──────────────────────────────────────────────────
 
 const (
-	EnvdPort       = 49983
-	envdAuth       = "Basic cm9vdDo="
-	connectJSON    = "application/connect+json"
-	OpenclawUIPort = 18789
+	EnvdPort = 49983
+	envdAuth = "Basic cm9vdDo="
+	// envdAccessTokenHeader carries the sandbox's envd access token. envd
+	// rejects calls without it once a token has been set through /init.
+	envdAccessTokenHeader = "X-Access-Token"
+	connectJSON           = "application/connect+json"
+	OpenclawUIPort        = 18789
 )
 
 // envdHTTPClient is a dedicated client for envd command execution.
@@ -60,8 +63,10 @@ func EnvdHTTPClient() *http.Client { return envdHTTPClient }
 
 // RunEnvdCommand executes a process command inside a sandbox via the envd
 // Connect API. Matches the old Rust run_envd_command + connect_envelope +
-// parse_connect_stream logic.
-func RunEnvdCommand(httpClient *http.Client, sandboxID, domain string, req map[string]interface{}) (*CommandOutput, error) {
+// parse_connect_stream logic. accessToken is the sandbox's envd access token
+// (see FetchEnvdAccessToken); "" sends none, for sandboxes whose envd does
+// not enforce one.
+func RunEnvdCommand(httpClient *http.Client, sandboxID, domain, accessToken string, req map[string]interface{}) (*CommandOutput, error) {
 	host := fmt.Sprintf("%d-%s.%s", EnvdPort, sandboxID, domain)
 	proxyURL := os.Getenv("AGENTHUB_SANDBOX_PROXY_URL")
 	if proxyURL == "" {
@@ -90,6 +95,9 @@ func RunEnvdCommand(httpClient *http.Client, sandboxID, domain string, req map[s
 	httpReq.Host = host
 	httpReq.Header.Set("Content-Type", connectJSON)
 	httpReq.Header.Set("Authorization", envdAuth)
+	if accessToken != "" {
+		httpReq.Header.Set(envdAccessTokenHeader, accessToken)
+	}
 
 	resp, err := httpClient.Do(httpReq)
 	if err != nil {
@@ -207,14 +215,14 @@ func ReadOpenclawGatewayTokenFromHost(statePath string) string {
 // host file → sandbox file (via envd) → fallback (the token CubeOps passed
 // to the apply script). The 5s sleep lets OpenClaw finish its in-process
 // reload before we read the freshly written openclaw.json.
-func ResolveGatewayToken(ctx context.Context, httpClient *http.Client, sandboxID, domain, hostStatePath, fallbackToken string) string {
+func ResolveGatewayToken(ctx context.Context, httpClient *http.Client, sandboxID, domain, envdToken, hostStatePath, fallbackToken string) string {
 	time.Sleep(5 * time.Second)
 
 	if hostToken := ReadOpenclawGatewayTokenFromHost(hostStatePath); hostToken != "" {
 		logging.G(ctx).Debugf("ResolveGatewayToken: using host-side token: sandboxID=%q hostStatePath=%q", sandboxID, hostStatePath)
 		return hostToken
 	}
-	if sandboxToken := readOpenclawGatewayToken(httpClient, sandboxID, domain); sandboxToken != "" {
+	if sandboxToken := readOpenclawGatewayToken(httpClient, sandboxID, domain, envdToken); sandboxToken != "" {
 		logging.G(ctx).Debugf("ResolveGatewayToken: using sandbox-side token: sandboxID=%q", sandboxID)
 		return sandboxToken
 	}
@@ -225,7 +233,7 @@ func ResolveGatewayToken(ctx context.Context, httpClient *http.Client, sandboxID
 // readOpenclawGatewayToken reads the gateway auth token from
 // /root/.openclaw/openclaw.json inside the sandbox via envd.
 // Matches old Rust read_openclaw_gateway_token.
-func readOpenclawGatewayToken(httpClient *http.Client, sandboxID, domain string) string {
+func readOpenclawGatewayToken(httpClient *http.Client, sandboxID, domain, envdToken string) string {
 	req := map[string]interface{}{
 		"process": map[string]interface{}{
 			"cmd": "/bin/bash",
@@ -244,7 +252,7 @@ PY`},
 		"stdin": false,
 	}
 
-	output, err := RunEnvdCommand(httpClient, sandboxID, domain, req)
+	output, err := RunEnvdCommand(httpClient, sandboxID, domain, envdToken, req)
 	if err != nil || output.ExitCode != 0 {
 		return ""
 	}
@@ -458,7 +466,7 @@ done
 // RestartOpenclawForInstance restarts the OpenClaw gateway process inside the
 // sandbox for the given agent instance. Returns the command output and error.
 // Matches old Rust restart_openclaw_for_record.
-func RestartOpenclawForInstance(inst *store.AgentInstance) (*CommandOutput, error) {
+func RestartOpenclawForInstance(inst *store.AgentInstance, envdToken string) (*CommandOutput, error) {
 	req := map[string]interface{}{
 		"process": map[string]interface{}{
 			"cmd":  "/bin/bash",
@@ -471,13 +479,13 @@ func RestartOpenclawForInstance(inst *store.AgentInstance) (*CommandOutput, erro
 		},
 		"stdin": false,
 	}
-	return RunEnvdCommand(envdHTTPClient, inst.SandboxID, inst.Domain, req)
+	return RunEnvdCommand(envdHTTPClient, inst.SandboxID, inst.Domain, envdToken, req)
 }
 
 // UpgradeOpenclawForInstance upgrades and restarts the OpenClaw gateway
 // inside the sandbox for the given agent instance.
 // Matches old Rust upgrade_agent_openclaw.
-func UpgradeOpenclawForInstance(inst *store.AgentInstance) (*CommandOutput, error) {
+func UpgradeOpenclawForInstance(inst *store.AgentInstance, envdToken string) (*CommandOutput, error) {
 	req := map[string]interface{}{
 		"process": map[string]interface{}{
 			"cmd":  "/bin/bash",
@@ -490,7 +498,7 @@ func UpgradeOpenclawForInstance(inst *store.AgentInstance) (*CommandOutput, erro
 		},
 		"stdin": false,
 	}
-	return RunEnvdCommand(envdHTTPClient, inst.SandboxID, inst.Domain, req)
+	return RunEnvdCommand(envdHTTPClient, inst.SandboxID, inst.Domain, envdToken, req)
 }
 
 // ── LLM config resolution ───────────────────────────────────────────────────
@@ -805,7 +813,7 @@ func egressCAPem() string {
 // The store parameter was historically present but unused inside this
 // function; it has been dropped so the signature matches the applyFn field
 // on AgentHubService (which needs to be injectable for tests).
-func ApplyOpenclawRuntime(ctx context.Context, httpClient *http.Client, sandboxID, domain string, plan *LLMRuntimePlan, opts *OpenclawApplyOptions) (*CommandOutput, error) {
+func ApplyOpenclawRuntime(ctx context.Context, httpClient *http.Client, sandboxID, domain, envdToken string, plan *LLMRuntimePlan, opts *OpenclawApplyOptions) (*CommandOutput, error) {
 	spec := OpenclawApplySpec(ctx, plan, opts)
 	specBytes, err := json.Marshal(spec)
 	if err != nil {
@@ -842,7 +850,7 @@ func ApplyOpenclawRuntime(ctx context.Context, httpClient *http.Client, sandboxI
 		"stdin": false,
 	}
 
-	output, err := RunEnvdCommand(httpClient, sandboxID, domain, req)
+	output, err := RunEnvdCommand(httpClient, sandboxID, domain, envdToken, req)
 	if err != nil {
 		return nil, fmt.Errorf("envd request failed: %w", err)
 	}
@@ -852,7 +860,7 @@ func ApplyOpenclawRuntime(ctx context.Context, httpClient *http.Client, sandboxI
 		if output.ExitCode == 0 || !isOpenclawConfigConflict(output) {
 			break
 		}
-		output, err = RunEnvdCommand(httpClient, sandboxID, domain, req)
+		output, err = RunEnvdCommand(httpClient, sandboxID, domain, envdToken, req)
 		if err != nil {
 			return nil, fmt.Errorf("envd retry failed: %w", err)
 		}

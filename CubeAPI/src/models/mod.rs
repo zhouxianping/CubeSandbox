@@ -723,6 +723,8 @@ pub struct Sandbox {
     #[serde(rename = "envdVersion")]
     pub envd_version: String,
 
+    /// Per-sandbox envd access token, sent to envd as `X-Access-Token`.
+    /// Omitted for sandboxes created before tokens were issued.
     #[serde(rename = "envdAccessToken", skip_serializing_if = "Option::is_none")]
     pub envd_access_token: Option<String>,
 
@@ -962,6 +964,8 @@ pub struct SandboxDetail {
     pub network: Option<SandboxNetworkConfigEcho>,
     #[serde(rename = "envdVersion")]
     pub envd_version: String,
+    /// Per-sandbox envd access token, sent to envd as `X-Access-Token`.
+    /// Omitted for sandboxes created before tokens were issued.
     #[serde(rename = "envdAccessToken", skip_serializing_if = "Option::is_none")]
     pub envd_access_token: Option<String>,
     /// Stored status or exit reason for the primary container. Omitted when unavailable.
