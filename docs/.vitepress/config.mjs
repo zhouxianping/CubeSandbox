@@ -258,6 +258,7 @@ export default withMermaid(defineConfig({
                 { text: 'Egress Proxy (Filtering & Secrets)', link: '/guide/security-proxy' },
                 { text: 'Sandbox-to-Sandbox Access', link: '/guide/sandbox-to-sandbox' },
                 { text: 'Restrict Public Access', link: '/guide/restrict-public-access' },
+                { text: 'envd Access Token', link: '/guide/envd-access-token' },
                 { text: 'Authentication', link: '/guide/authentication' },
                 { text: 'HTTPS & Domain Resolution', link: '/guide/https-and-domain' },
                 { text: 'Network Hardening', link: '/guide/network-hardening' }
@@ -508,6 +509,7 @@ export default withMermaid(defineConfig({
                 { text: '出网安全代理（过滤与凭证注入）', link: '/zh/guide/security-proxy' },
                 { text: '沙箱间互访', link: '/zh/guide/sandbox-to-sandbox' },
                 { text: '限制公开访问', link: '/zh/guide/restrict-public-access' },
+                { text: 'envd Access Token', link: '/zh/guide/envd-access-token' },
                 { text: 'API 鉴权', link: '/zh/guide/authentication' },
                 { text: 'HTTPS 与域名解析', link: '/zh/guide/https-and-domain' },
                 { text: '网络加固', link: '/zh/guide/network-hardening' }

@@ -267,4 +267,5 @@ exposed, `enable_exposed_port` off, egress policy blocking).
 
 - [Network Policy](./network-policy.md) — sandbox egress allow/deny lists and L7 rules.
 - [Restrict Public Access](./restrict-public-access.md) — per-sandbox tokens on the CubeProxy ingress.
+- [envd Access Token](./envd-access-token.md) — envd's own token, which also covers the host-port path.
 - [Egress Proxy (Filtering & Secrets)](./security-proxy.md) — domain filtering and credential injection for outbound HTTP/HTTPS.
