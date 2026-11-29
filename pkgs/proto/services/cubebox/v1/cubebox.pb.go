@@ -3006,9 +3006,14 @@ type RunCubeSandboxRequest struct {
 	// snapshot_mode describes the snapshot this sandbox is created from:
 	// "full" (memory restore) or "fs-only" (cold boot). Empty means full.
 	// It is set by Master from the snapshot record; clients cannot set it.
-	SnapshotMode  string `protobuf:"bytes,20,opt,name=snapshot_mode,json=snapshotMode,proto3" json:"snapshot_mode,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	SnapshotMode string `protobuf:"bytes,20,opt,name=snapshot_mode,json=snapshotMode,proto3" json:"snapshot_mode,omitempty"`
+	// envd_access_token is the per-sandbox envd access token allocated by
+	// Master. Cubelet publishes its SHA-512 to the metadata service and, when
+	// the guest envd runs in sandbox mode, sets it through envd /init. Secret:
+	// never log it and never copy it into annotations or pause packages.
+	EnvdAccessToken string `protobuf:"bytes,21,opt,name=envd_access_token,json=envdAccessToken,proto3" json:"envd_access_token,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *RunCubeSandboxRequest) Reset() {
@@ -3142,6 +3147,13 @@ func (x *RunCubeSandboxRequest) GetRestartBackoff() *RestartBackoffConfig {
 func (x *RunCubeSandboxRequest) GetSnapshotMode() string {
 	if x != nil {
 		return x.SnapshotMode
+	}
+	return ""
+}
+
+func (x *RunCubeSandboxRequest) GetEnvdAccessToken() string {
+	if x != nil {
+		return x.EnvdAccessToken
 	}
 	return ""
 }
@@ -4782,9 +4794,13 @@ type AppSnapshotResponse struct {
 	ShimVersion string `protobuf:"bytes,15,opt,name=shim_version,json=shimVersion,proto3" json:"shim_version,omitempty"`
 	// S3: cubecow_export_snapshot uuids JSON (rootfs/memory/metadata).
 	// Filled before this RPC returns. Empty on xfs.
-	RemoteUuids   string `protobuf:"bytes,16,opt,name=remote_uuids,json=remoteUuids,proto3" json:"remote_uuids,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	RemoteUuids string `protobuf:"bytes,16,opt,name=remote_uuids,json=remoteUuids,proto3" json:"remote_uuids,omitempty"`
+	// Content of the guest's /run/e2b/.E2B_SANDBOX marker at snapshot time
+	// ("true" when envd runs without -isnotfc and therefore validates access
+	// token changes against the metadata service). Empty when unknown.
+	EnvdSandboxMode string `protobuf:"bytes,17,opt,name=envd_sandbox_mode,json=envdSandboxMode,proto3" json:"envd_sandbox_mode,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *AppSnapshotResponse) Reset() {
@@ -4925,6 +4941,13 @@ func (x *AppSnapshotResponse) GetShimVersion() string {
 func (x *AppSnapshotResponse) GetRemoteUuids() string {
 	if x != nil {
 		return x.RemoteUuids
+	}
+	return ""
+}
+
+func (x *AppSnapshotResponse) GetEnvdSandboxMode() string {
+	if x != nil {
+		return x.EnvdSandboxMode
 	}
 	return ""
 }
@@ -7237,7 +7260,7 @@ const file_services_cubebox_v1_cubebox_proto_rawDesc = "" +
 	"\rplugin_volume\x18\v \x01(\v24.cubelet.services.volumeplugin.v1.PluginVolumeSourceR\fpluginVolume\"l\n" +
 	"\x06Volume\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12N\n" +
-	"\rvolume_source\x18\x02 \x01(\v2).cubelet.services.cubebox.v1.VolumeSourceR\fvolumeSource\"\xef\a\n" +
+	"\rvolume_source\x18\x02 \x01(\v2).cubelet.services.cubebox.v1.VolumeSourceR\fvolumeSource\"\x9b\b\n" +
 	"\x15RunCubeSandboxRequest\x12\x1c\n" +
 	"\trequestID\x18\x01 \x01(\tR\trequestID\x12=\n" +
 	"\avolumes\x18\a \x03(\v2#.cubelet.services.cubebox.v1.VolumeR\avolumes\x12L\n" +
@@ -7256,7 +7279,8 @@ const file_services_cubebox_v1_cubebox_proto_rawDesc = "" +
 	"\abackend\x18\x11 \x01(\tR\abackend\x12%\n" +
 	"\x0erestart_policy\x18\x12 \x01(\tR\rrestartPolicy\x12Z\n" +
 	"\x0frestart_backoff\x18\x13 \x01(\v21.cubelet.services.cubebox.v1.RestartBackoffConfigR\x0erestartBackoff\x12#\n" +
-	"\rsnapshot_mode\x18\x14 \x01(\tR\fsnapshotMode\x1a>\n" +
+	"\rsnapshot_mode\x18\x14 \x01(\tR\fsnapshotMode\x12*\n" +
+	"\x11envd_access_token\x18\x15 \x01(\tR\x0fenvdAccessToken\x1a>\n" +
 	"\x10AnnotationsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a9\n" +
@@ -7423,7 +7447,7 @@ const file_services_cubebox_v1_cubebox_proto_rawDesc = "" +
 	"\x12AppSnapshotRequest\x12Y\n" +
 	"\x0ecreate_request\x18\x01 \x01(\v22.cubelet.services.cubebox.v1.RunCubeSandboxRequestR\rcreateRequest\x12!\n" +
 	"\fsnapshot_dir\x18\x02 \x01(\tR\vsnapshotDir\x12\x18\n" +
-	"\abackend\x18\x03 \x01(\tR\abackend\"\xdc\x04\n" +
+	"\abackend\x18\x03 \x01(\tR\abackend\"\x88\x05\n" +
 	"\x13AppSnapshotResponse\x12\x1c\n" +
 	"\trequestID\x18\x01 \x01(\tR\trequestID\x124\n" +
 	"\x03ret\x18\x02 \x01(\v2\".cubelet.services.errorcode.v1.RetR\x03ret\x12\x1c\n" +
@@ -7447,7 +7471,8 @@ const file_services_cubebox_v1_cubebox_proto_rawDesc = "" +
 	"\x0ekernel_version\x18\r \x01(\tR\rkernelVersion\x12!\n" +
 	"\fenvd_version\x18\x0e \x01(\tR\venvdVersion\x12!\n" +
 	"\fshim_version\x18\x0f \x01(\tR\vshimVersion\x12!\n" +
-	"\fremote_uuids\x18\x10 \x01(\tR\vremoteUuids\"\xd4\x01\n" +
+	"\fremote_uuids\x18\x10 \x01(\tR\vremoteUuids\x12*\n" +
+	"\x11envd_sandbox_mode\x18\x11 \x01(\tR\x0fenvdSandboxMode\"\xd4\x01\n" +
 	"\x14CommitSandboxRequest\x12\x1c\n" +
 	"\trequestID\x18\x01 \x01(\tR\trequestID\x12\x1c\n" +
 	"\tsandboxID\x18\x02 \x01(\tR\tsandboxID\x12\x1e\n" +

@@ -257,7 +257,7 @@ func TestDoCreateTimeEnvdInitPostsEnvVars(t *testing.T) {
 	sandBox := &cubeboxstore.CubeBox{IP: "127.0.0.1"}
 
 	l := &local{envdHTTPClient: server.Client(), envdInitPort: port}
-	if err := l.doCreateTimeEnvdInit(context.Background(), req, sandBox); err != nil {
+	if err := l.doCreateTimeEnvdInit(context.Background(), req, sandBox, false); err != nil {
 		t.Fatalf("doCreateTimeEnvdInit err=%v", err)
 	}
 	envVars, ok := gotBody["envVars"].(map[string]any)
@@ -298,7 +298,7 @@ func TestDoCreateTimeEnvdInitFailsOnHTTPError(t *testing.T) {
 	sandBox := &cubeboxstore.CubeBox{IP: "127.0.0.1"}
 
 	l := &local{envdHTTPClient: server.Client(), envdInitPort: port}
-	retErr := l.doCreateTimeEnvdInit(context.Background(), req, sandBox)
+	retErr := l.doCreateTimeEnvdInit(context.Background(), req, sandBox, false)
 	if retErr == nil {
 		t.Fatal("expected init failure")
 	}
@@ -338,7 +338,7 @@ func TestDoCreateTimeEnvdInitRetriesTransientHTTPError(t *testing.T) {
 	sandBox := &cubeboxstore.CubeBox{IP: "127.0.0.1"}
 
 	l := &local{envdHTTPClient: server.Client(), envdInitPort: port}
-	if err := l.doCreateTimeEnvdInit(context.Background(), req, sandBox); err != nil {
+	if err := l.doCreateTimeEnvdInit(context.Background(), req, sandBox, false); err != nil {
 		t.Fatalf("doCreateTimeEnvdInit err=%v", err)
 	}
 	assert.Equal(t, envdInitMaxAttempts, callCount)
@@ -370,7 +370,7 @@ func TestDoCreateTimeEnvdInitRetriesTransportError(t *testing.T) {
 	sandBox := &cubeboxstore.CubeBox{IP: "127.0.0.1"}
 
 	l := &local{envdHTTPClient: client, envdInitPort: 49983}
-	if err := l.doCreateTimeEnvdInit(context.Background(), req, sandBox); err != nil {
+	if err := l.doCreateTimeEnvdInit(context.Background(), req, sandBox, false); err != nil {
 		t.Fatalf("doCreateTimeEnvdInit err=%v", err)
 	}
 	assert.Equal(t, envdInitMaxAttempts, callCount)
@@ -404,7 +404,7 @@ func TestDoCreateTimeEnvdInitFallsBackWithoutEnvdSupportAnnotation(t *testing.T)
 	sandBox := &cubeboxstore.CubeBox{IP: "127.0.0.1"}
 
 	l := &local{envdHTTPClient: server.Client(), envdInitPort: port}
-	if err := l.doCreateTimeEnvdInit(context.Background(), req, sandBox); err != nil {
+	if err := l.doCreateTimeEnvdInit(context.Background(), req, sandBox, false); err != nil {
 		t.Fatalf("doCreateTimeEnvdInit err=%v", err)
 	}
 	if !called {
@@ -426,7 +426,7 @@ func TestDoCreateTimeEnvdInitFailsWithoutEnvdSupportAnnotationWhenEnvdUnavailabl
 	sandBox := &cubeboxstore.CubeBox{IP: "127.0.0.1"}
 
 	l := &local{envdHTTPClient: client, envdInitPort: 49983}
-	retErr := l.doCreateTimeEnvdInit(context.Background(), req, sandBox)
+	retErr := l.doCreateTimeEnvdInit(context.Background(), req, sandBox, false)
 	if retErr == nil {
 		t.Fatal("expected init failure when envd init cannot be reached without envd support annotation")
 	}

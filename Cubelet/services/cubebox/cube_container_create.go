@@ -57,6 +57,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/container/virtiofs"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/controller/runtemplate/templatetypes"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/mmds"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/recov"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/restartpolicy"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ret"
@@ -131,7 +132,7 @@ func (l *local) Create(ctx context.Context, opts *workflow.CreateContext) error 
 	defer func() {
 		if CubeLog.GetLevel() == CubeLog.DEBUG {
 			log.G(ctx).WithFields(CubeLog.Fields{
-				"req":      log.WithJsonValue(realReq),
+				"req":      log.WithJsonValue(redactRunRequest(realReq)),
 				"duration": time.Since(startTime).String(),
 			}).Debugf("create sandbox %s", opts.SandboxID)
 		}
@@ -259,7 +260,7 @@ func persistCreateResult(sandboxID string, retE, saveErr error) error {
 		fmt.Sprintf("persist sandbox %s after create: %v", sandboxID, saveErr))
 }
 
-func (l *local) createContainers(ctx context.Context, flowOpts *workflow.CreateContext) error {
+func (l *local) createContainers(ctx context.Context, flowOpts *workflow.CreateContext) (retErr error) {
 	realReq := flowOpts.ReqInfo
 
 	ociRuntime, err := l.getSandboxRuntime(realReq)
@@ -288,6 +289,9 @@ func (l *local) createContainers(ctx context.Context, flowOpts *workflow.CreateC
 		RuntimeHandler:    realReq.GetRuntimeHandler(),
 		ExposedPorts:      append([]int64(nil), realReq.GetExposedPorts()...),
 		CubeNetworkConfig: cloneCubeNetworkConfig(realReq.GetCubeNetworkConfig()),
+		// Only the hash is kept on the row; the token itself stays in the
+		// request (and OriginalRequest when a restart policy needs it).
+		EnvdAccessTokenHash: mmds.HashAccessToken(realReq.GetEnvdAccessToken()),
 	}
 	if flowOpts.RestartPrior != nil && (flowOpts.IsRestart || flowOpts.RestartPrior.StatusSeq != 0 || flowOpts.RestartPrior.RestartCount != 0 || flowOpts.RestartPrior.LastExitReason != "" || len(flowOpts.RestartPrior.OriginalRequest) > 0) {
 		applyRestartBookkeeping(sandBox, flowOpts.RestartPrior, flowOpts.IsRestart)
@@ -349,6 +353,14 @@ func (l *local) createContainers(ctx context.Context, flowOpts *workflow.CreateC
 	}
 
 	sandBox.Metadata.AddLabels(l.genListFilterLabels(ctx, realReq, sandBox))
+	// Publish metadata before the guest can run: envd validates the /init
+	// below against it, and a resumed envd must find its hash on this node.
+	registerSandboxMMDS(sandBox)
+	defer func() {
+		if retErr != nil {
+			mmds.Default().Delete(sandBox.IP, sandBox.ID)
+		}
+	}()
 	if err = l.createCubeboxContainer(ctx, flowOpts, realReq, sandBox); err != nil {
 		return err
 	}
@@ -498,7 +510,7 @@ func (l *local) createContainers(ctx context.Context, flowOpts *workflow.CreateC
 	l.resolveSandboxShimCapabilities(ctx, sandBox)
 	l.resolveSandboxGuestCapabilities(ctx, sandBox)
 
-	if err := l.doCreateTimeEnvdInit(ctx, realReq, sandBox); err != nil {
+	if err := l.doCreateTimeEnvdInit(ctx, realReq, sandBox, flowOpts.IsPauseResume()); err != nil {
 		cleanupErr := l.cleanupAfterEnvdInitFailure(flowOpts, realReq, sandBox)
 		if cleanupErr == nil {
 			// The sandbox has already been torn down synchronously, so the outer

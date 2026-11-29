@@ -227,6 +227,7 @@ func init() {
 			// pick it up without taking a hard dependency on this package.
 			resourcesource.Set(cb)
 			restarts.bind(s)
+			recoverSandboxMMDS(cb.cubeboxManger.List())
 			restarts.Recover()
 			restarts.startStatusReporter()
 			restarts.startStabilizer()
@@ -284,7 +285,7 @@ func (s *service) Register(server *grpc.Server) error {
 
 func safePrint(req *cubebox.RunCubeSandboxRequest) string {
 	tmpReq := &cubebox.RunCubeSandboxRequest{}
-	body, _ := jsoniter.Marshal(req)
+	body, _ := jsoniter.Marshal(redactRunRequest(req))
 	jsoniter.Unmarshal(body, tmpReq)
 	for _, c := range tmpReq.GetContainers() {
 		c.Envs = []*cubebox.KeyValue{
@@ -465,7 +466,7 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 	}
 	ctx = CubeLog.WithRequestTrace(ctx, rt)
 	if log.IsDebug() {
-		log.G(ctx).Debugf("RunCubeSandboxRequest:%s", utils.InterfaceToString(req))
+		log.G(ctx).Debugf("RunCubeSandboxRequest:%s", utils.InterfaceToString(redactRunRequest(req)))
 	} else {
 		log.G(ctx).Errorf("RunCubeSandboxRequest:%s", safePrint(req))
 	}

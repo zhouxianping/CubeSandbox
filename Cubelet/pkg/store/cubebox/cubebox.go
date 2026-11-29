@@ -55,7 +55,8 @@ type Metadata struct {
 	DeletedTime *time.Time `json:"deleted_time,omitempty"`
 
 	// OriginalRequest is the create request, kept only when a restart policy
-	// needs it. Credentials are not part of the open-source request schema.
+	// needs it. Image pull credentials are stripped; envd_access_token is kept
+	// on purpose so a restart can set the same token in the fresh envd.
 	OriginalRequest []byte `json:"original_request,omitempty"`
 
 	RestartCount            int32  `json:"restart_count,omitempty"`
@@ -214,6 +215,10 @@ type CubeBox struct {
 	IP           string
 	PortMappings []*cubebox.PortMapping
 	CGroupPath   string
+	// EnvdAccessTokenHash is the accessTokenHash the metadata service
+	// publishes for IP (hex SHA-512 of the envd access token). Empty when the
+	// sandbox has no token.
+	EnvdAccessTokenHash string `json:"envd_access_token_hash,omitempty"`
 
 	FirstContainerName string `json:"first_container_name,omitempty"`
 	Containers         map[string]*Container

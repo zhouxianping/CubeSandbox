@@ -274,43 +274,67 @@ func waitSnapshotReadinessProbe(ctx context.Context, result <-chan error) error 
 	}
 }
 
-func (l *local) doCreateTimeEnvdInit(ctx context.Context, req *cubebox.RunCubeSandboxRequest, sandBox *cubeboxstore.CubeBox) error {
-	if req == nil || sandBox == nil || req.Annotations == nil {
+// envdInitAccessToken returns the access token Cubelet must set through envd
+// /init, or "" when this sandbox gets none. Only an envd running in sandbox
+// mode (no -isnotfc) checks token changes against the metadata service; an
+// -isnotfc envd would reject the token swap a clone or snapshot restore needs.
+func envdInitAccessToken(req *cubebox.RunCubeSandboxRequest) string {
+	token := req.GetEnvdAccessToken()
+	if token == "" || !requestHasEnvd(req) {
+		return ""
+	}
+	if strings.TrimSpace(req.GetAnnotations()[constants.MasterAnnotationComponentEnvdSandboxMode]) != "true" {
+		return ""
+	}
+	return token
+}
+
+// doCreateTimeEnvdInit calls envd /init after the guest is up. It sends the
+// create-time env vars and, when envdInitAccessToken says so, the access
+// token. Sandboxes without either never get an /init: a guest without envd
+// would fail it and fail the create.
+//
+// resume restores a memory image whose envd already holds the token, so it
+// never triggers an /init on its own; when the env-var replay runs there it
+// carries the same token, which envd accepts without consulting MMDS.
+func (l *local) doCreateTimeEnvdInit(ctx context.Context, req *cubebox.RunCubeSandboxRequest, sandBox *cubeboxstore.CubeBox, resume bool) error {
+	if req == nil || sandBox == nil {
 		return nil
 	}
-	raw := strings.TrimSpace(req.Annotations[constants.MasterAnnotationCreateTimeEnvVars])
-	if raw == "" {
-		return nil
+	var envVars map[string]string
+	if raw := strings.TrimSpace(req.GetAnnotations()[constants.MasterAnnotationCreateTimeEnvVars]); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &envVars); err != nil {
+			return ret.Errorf(errorcode.ErrorCode_InvalidParamFormat, "invalid create_time_env_vars annotation: %v", err)
+		}
 	}
-	envVars := map[string]string{}
-	if err := json.Unmarshal([]byte(raw), &envVars); err != nil {
-		return ret.Errorf(errorcode.ErrorCode_InvalidParamFormat, "invalid create_time_env_vars annotation: %v", err)
-	}
-	if len(envVars) == 0 {
+	accessToken := envdInitAccessToken(req)
+	if len(envVars) == 0 && (accessToken == "" || resume) {
 		return nil
 	}
 	if strings.TrimSpace(sandBox.IP) == "" {
-		return ret.Err(errorcode.ErrorCode_CreateNetworkFailed, "sandbox IP is empty for create_time_env_vars init")
+		return ret.Err(errorcode.ErrorCode_CreateNetworkFailed, "sandbox IP is empty for envd init")
 	}
 
 	body, err := json.Marshal(struct {
-		EnvVars map[string]string `json:"envVars"`
+		EnvVars     map[string]string `json:"envVars,omitempty"`
+		AccessToken string            `json:"accessToken,omitempty"`
 	}{
-		EnvVars: envVars,
+		EnvVars:     envVars,
+		AccessToken: accessToken,
 	})
 	if err != nil {
-		return ret.Errorf(errorcode.ErrorCode_InvalidParamFormat, "marshal create_time_env_vars init request failed: %v", err)
+		return ret.Errorf(errorcode.ErrorCode_InvalidParamFormat, "marshal envd init request failed: %v", err)
 	}
 
 	port := l.getEnvdInitPort()
-	hasEnvdCapability := strings.TrimSpace(req.Annotations[constants.MasterAnnotationComponentEnvdVersion]) != ""
+	hasEnvdCapability := strings.TrimSpace(req.GetAnnotations()[constants.MasterAnnotationComponentEnvdVersion]) != "" || accessToken != ""
 	if !hasEnvdCapability {
 		// Templates built before envd capability propagation do not carry the
 		// annotation. Keep them backward-compatible by probing the default envd
 		// init endpoint with the same bounded retry instead of rejecting upfront.
 		log.G(ctx).WithFields(CubeLog.Fields{
 			"sandboxID":    sandBox.ID,
-			"templateID":   strings.TrimSpace(req.Annotations[constants.MasterAnnotationAppSnapshotTemplateID]),
+			"templateID":   strings.TrimSpace(req.GetAnnotations()[constants.MasterAnnotationAppSnapshotTemplateID]),
 			"envdInitPort": port,
 		}).Warnf("missing envd support annotation; probing default envd init endpoint with bounded retry")
 	}
@@ -329,15 +353,15 @@ func (l *local) doCreateTimeEnvdInitWithRetry(ctx context.Context, sandboxIP str
 		}
 		lastErr = err
 		if !retryable || attempt == envdInitMaxAttempts {
-			return newEnvdInitFailure("create_time_env_vars init failed after bounded retry", hasEnvdCapability, err)
+			return newEnvdInitFailure("envd init failed after bounded retry", hasEnvdCapability, err)
 		}
 		select {
 		case <-time.After(envdInitRetryDelay):
 		case <-ctx.Done():
-			return newEnvdInitFailure("create_time_env_vars init canceled during bounded retry", hasEnvdCapability, lastErr)
+			return newEnvdInitFailure("envd init canceled during bounded retry", hasEnvdCapability, lastErr)
 		}
 	}
-	return newEnvdInitFailure("create_time_env_vars init failed after bounded retry", hasEnvdCapability, lastErr)
+	return newEnvdInitFailure("envd init failed after bounded retry", hasEnvdCapability, lastErr)
 }
 
 func (l *local) doCreateTimeEnvdInitAttempt(ctx context.Context, sandboxIP string, port int, body []byte) (bool, error) {

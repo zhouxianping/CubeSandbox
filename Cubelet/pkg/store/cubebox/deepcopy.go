@@ -26,6 +26,7 @@ func (cb *CubeBox) DeepCopy() *CubeBox {
 		AppID:                                  cb.AppID,
 		IP:                                     cb.IP,
 		CGroupPath:                             cb.CGroupPath,
+		EnvdAccessTokenHash:                    cb.EnvdAccessTokenHash,
 		FirstContainerName:                     cb.FirstContainerName,
 		NumaNode:                               cb.NumaNode,
 		Queues:                                 cb.Queues,

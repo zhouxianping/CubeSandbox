@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -106,16 +107,16 @@ func killProbeProcess(process containerd.Process, statusCh <-chan containerd.Exi
 	select {
 	case <-statusCh:
 	case <-time.After(envdVersionExecTimeout):
-		logger.Warnf("collect envd version: exec did not reap after kill")
+		logger.Warnf("guest probe: exec did not reap after kill")
 	}
 }
 
 // abortProbe logs a wait/start failure and best-effort kills the probe process.
 func abortProbe(process containerd.Process, statusCh <-chan containerd.ExitStatus, logger *log.CubeWrapperLogEntry, phase string, err error) {
 	if probeCallTimedOut(err) {
-		logger.Warnf("collect envd version: %s timed out: %v", phase, err)
+		logger.Warnf("guest probe: %s timed out: %v", phase, err)
 	} else {
-		logger.Warnf("collect envd version: %s failed: %v", phase, err)
+		logger.Warnf("guest probe: %s failed: %v", phase, err)
 	}
 	killProbeProcess(process, statusCh, logger)
 }
@@ -130,23 +131,65 @@ func abortProbe(process containerd.Process, statusCh <-chan containerd.ExitStatu
 // Security: the command always executes inside the microVM guest (task.Exec),
 // never on the host, so an untrusted custom-image binary stays confined to the
 // sandbox.
-func (s *service) collectEnvdVersion(ctx context.Context, sandboxID string) (version string) {
+func (s *service) collectEnvdVersion(ctx context.Context, sandboxID string) string {
+	out, ok := s.execGuestProbe(ctx, sandboxID, "collect envd version", []string{"envd", "--version"})
+	if !ok {
+		return ""
+	}
+	logger := log.G(ctx).WithField("sandboxID", sandboxID)
+	version := envdSemverRe.FindString(out)
+	if version == "" {
+		logger.Warnf("collect envd version: no semver in output")
+		return ""
+	}
+	logger.Infof("collect envd version: %s", version)
+	return version
+}
+
+// envdSandboxMarker is written by envd at startup with !isNotFC: "true" when
+// it runs in sandbox mode and checks access-token changes against MMDS.
+const envdSandboxMarker = "/run/e2b/.E2B_SANDBOX"
+
+// collectEnvdSandboxMode reads envd's sandbox marker inside the guest. It
+// returns "true" or "false", or "" when the marker is missing or unreadable
+// (no envd, an envd that predates the marker, or a failed probe). Callers
+// must treat "" like "false". Best-effort in the same way as
+// collectEnvdVersion.
+func (s *service) collectEnvdSandboxMode(ctx context.Context, sandboxID string) string {
+	out, ok := s.execGuestProbe(ctx, sandboxID, "collect envd sandbox mode", []string{"cat", envdSandboxMarker})
+	if !ok {
+		return ""
+	}
+	switch mode := strings.TrimSpace(out); mode {
+	case "true", "false":
+		log.G(ctx).WithField("sandboxID", sandboxID).Infof("collect envd sandbox mode: %s", mode)
+		return mode
+	default:
+		log.G(ctx).WithField("sandboxID", sandboxID).Warnf("collect envd sandbox mode: unexpected marker content")
+		return ""
+	}
+}
+
+// execGuestProbe runs args in the guest of sandboxID with the main
+// container's process spec and returns its combined output. ok is false on
+// any failure, timeout or non-zero exit; it never panics into the caller.
+func (s *service) execGuestProbe(ctx context.Context, sandboxID, what string, args []string) (out string, ok bool) {
 	logger := log.G(ctx).WithField("sandboxID", sandboxID)
 
 	// Self-contained panic guard: this runs inside the AppSnapshot/CommitSandbox
 	// success path, so a panic here must NOT bubble up and fail an already-good
-	// snapshot. Swallow it and degrade to the empty/fallback version.
+	// snapshot.
 	defer func() {
 		if r := recover(); r != nil {
-			logger.Warnf("collect envd version: recovered from panic: %v", r)
-			version = ""
+			logger.Warnf("%s: recovered from panic: %v", what, r)
+			out, ok = "", false
 		}
 	}()
 
 	cb, err := s.cubeboxMgr.cubeboxManger.Get(ctx, sandboxID)
 	if err != nil {
-		logger.Warnf("collect envd version: get cubebox failed: %v", err)
-		return ""
+		logger.Warnf("%s: get cubebox failed: %v", what, err)
+		return "", false
 	}
 	ns := cb.Namespace
 	if ns == "" {
@@ -157,28 +200,28 @@ func (s *service) collectEnvdVersion(ctx context.Context, sandboxID string) (ver
 
 	container, err := s.cubeboxMgr.client.LoadContainer(execCtx, sandboxID)
 	if err != nil {
-		logger.Warnf("collect envd version: load container failed: %v", err)
-		return ""
+		logger.Warnf("%s: load container failed: %v", what, err)
+		return "", false
 	}
 	task, err := container.Task(execCtx, nil)
 	if err != nil {
-		logger.Warnf("collect envd version: get task failed: %v", err)
-		return ""
+		logger.Warnf("%s: get task failed: %v", what, err)
+		return "", false
 	}
 	spec, err := container.Spec(execCtx)
 	if err != nil {
-		logger.Warnf("collect envd version: get container spec failed: %v", err)
-		return ""
+		logger.Warnf("%s: get container spec failed: %v", what, err)
+		return "", false
 	}
 	if spec.Process == nil {
-		logger.Warnf("collect envd version: container spec has no process")
-		return ""
+		logger.Warnf("%s: container spec has no process", what)
+		return "", false
 	}
 	pspecCopy := *spec.Process
 	pspecCopy.Env = append([]string{}, spec.Process.Env...)
 	pspec := &pspecCopy
 	pspec.Terminal = true
-	pspec.Args = []string{"envd", "--version"}
+	pspec.Args = args
 
 	stdout := &boundedBuffer{limit: envdVersionOutputLimit}
 	execID := envdVersionExecIDPrefix + uuid.New().String()
@@ -190,16 +233,16 @@ func (s *service) collectEnvdVersion(ctx context.Context, sandboxID string) (ver
 	})
 	if err != nil {
 		if probeCallTimedOut(err) {
-			logger.Warnf("collect envd version: exec timed out: %v", err)
+			logger.Warnf("%s: exec timed out: %v", what, err)
 		} else {
-			logger.Warnf("collect envd version: exec failed: %v", err)
+			logger.Warnf("%s: exec failed: %v", what, err)
 		}
-		return ""
+		return "", false
 	}
 	defer func() {
 		deleteCtx := namespaces.WithNamespace(context.Background(), ns)
 		if _, derr := process.Delete(deleteCtx); derr != nil {
-			logger.Warnf("collect envd version: delete exec process failed: %v", derr)
+			logger.Warnf("%s: delete exec process failed: %v", what, derr)
 		}
 	}()
 
@@ -208,33 +251,26 @@ func (s *service) collectEnvdVersion(ctx context.Context, sandboxID string) (ver
 	})
 	if err != nil {
 		abortProbe(process, nil, logger, "wait", err)
-		return ""
+		return "", false
 	}
 	_, err = runProbeCall(execCtx, func() (struct{}, error) {
 		return struct{}{}, process.Start(execCtx)
 	})
 	if err != nil {
 		abortProbe(process, statusCh, logger, "start", err)
-		return ""
+		return "", false
 	}
 
 	select {
 	case <-execCtx.Done():
 		killProbeProcess(process, statusCh, logger)
-		logger.Warnf("collect envd version: timed out after %s", envdVersionExecTimeout)
-		return ""
+		logger.Warnf("%s: timed out after %s", what, envdVersionExecTimeout)
+		return "", false
 	case status := <-statusCh:
 		if code, _, serr := status.Result(); serr != nil || code != 0 {
-			logger.Warnf("collect envd version: non-zero exit (code=%d err=%v)", code, serr)
-			return ""
+			logger.Warnf("%s: non-zero exit (code=%d err=%v)", what, code, serr)
+			return "", false
 		}
 	}
-
-	version = envdSemverRe.FindString(stdout.String())
-	if version == "" {
-		logger.Warnf("collect envd version: no semver in output")
-		return ""
-	}
-	logger.Infof("collect envd version: %s", version)
-	return version
+	return stdout.String(), true
 }

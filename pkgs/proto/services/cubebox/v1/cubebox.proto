@@ -618,6 +618,12 @@ message RunCubeSandboxRequest {
   // "full" (memory restore) or "fs-only" (cold boot). Empty means full.
   // It is set by Master from the snapshot record; clients cannot set it.
   string snapshot_mode = 20;
+
+  // envd_access_token is the per-sandbox envd access token allocated by
+  // Master. Cubelet publishes its SHA-512 to the metadata service and, when
+  // the guest envd runs in sandbox mode, sets it through envd /init. Secret:
+  // never log it and never copy it into annotations or pause packages.
+  string envd_access_token = 21;
 }
 
 message RunCubeSandboxResponse {
@@ -927,6 +933,10 @@ message AppSnapshotResponse {
   // S3: cubecow_export_snapshot uuids JSON (rootfs/memory/metadata).
   // Filled before this RPC returns. Empty on xfs.
   string remote_uuids = 16;
+  // Content of the guest's /run/e2b/.E2B_SANDBOX marker at snapshot time
+  // ("true" when envd runs without -isnotfc and therefore validates access
+  // token changes against the metadata service). Empty when unknown.
+  string envd_sandbox_mode = 17;
 }
 
 message CommitSandboxRequest {

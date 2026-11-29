@@ -255,8 +255,12 @@ const (
 	MasterAnnotationWritableLayerSize       = "cube.master.rootfs.writable_layer_size"
 	MasterAnnotationTemplateSpecFingerprint = "cube.master.template.spec_fingerprint"
 	MasterAnnotationComponentEnvdVersion    = "cube.master.components.envd.version"
-	MasterAnnotationCreateTimeEnvVars       = "cube.master.internal.create_time_env_vars"
-	MasterAnnotationInstanceType            = "cube.master.instance.type"
+	// MasterAnnotationComponentEnvdSandboxMode is "true" when the template's
+	// envd runs without -isnotfc, i.e. it validates access-token changes
+	// against the metadata service. Collected at template build.
+	MasterAnnotationComponentEnvdSandboxMode = "cube.master.components.envd.sandbox-mode"
+	MasterAnnotationCreateTimeEnvVars        = "cube.master.internal.create_time_env_vars"
+	MasterAnnotationInstanceType             = "cube.master.instance.type"
 	// MasterAnnotationCgroupMode is the guest cgroup hierarchy selector for
 	// the template and every sandbox created from it: empty = default unified
 	// v2 hierarchy; "legacy" lets the guest mount cgroup v1 controllers itself

@@ -19,6 +19,7 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/tencentcloud/CubeSandbox/CubeNet/cubevs"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/network/runtime/systemnet"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/mmds"
 	CubeLog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 )
 
@@ -216,6 +217,11 @@ func newProductionControllerDeps(cfg Config) (networkControllerDeps, error) {
 	}
 	cubeRouter, err := initCubeVS(cfg, device, cubeDev)
 	if err != nil {
+		return networkControllerDeps{}, err
+	}
+	// The datapath now steers guest 169.254.169.254:80 here; without a
+	// listener envd's access-token checks would fail, so refuse to start.
+	if _, err := mmds.Start(net.JoinHostPort(cubeDev.IP.String(), strconv.Itoa(int(cubevs.MMDSHostPort)))); err != nil {
 		return networkControllerDeps{}, err
 	}
 	return networkControllerDeps{

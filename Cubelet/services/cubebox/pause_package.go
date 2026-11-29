@@ -323,9 +323,13 @@ func expandPauseSnapshotPackage(req *cubebox.RunCubeSandboxRequest) error {
 	thinNetworkType := req.GetNetworkType()
 	thinRuntimeHandler := req.GetRuntimeHandler()
 	thinExposedPorts := append([]int64(nil), req.GetExposedPorts()...)
+	// The envd token is never written into the package; only Master's thin
+	// request carries it.
+	thinEnvdAccessToken := req.GetEnvdAccessToken()
 
 	*req = *packed
 	binding.applyTo(req)
+	req.EnvdAccessToken = thinEnvdAccessToken
 
 	// Prefer packed values; fall back to thin Create for older pause snaps.
 	if req.GetCubeNetworkConfig() == nil {

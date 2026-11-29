@@ -473,6 +473,7 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 	// the app-snapshot exec gate, and both capture paths resume the guest
 	// before returning here, so the probe can still run.
 	envdVersion := s.collectEnvdVersion(ctx, sandboxID)
+	envdSandboxMode := s.collectEnvdSandboxMode(ctx, sandboxID)
 
 	stepLog.Infof("Step 5: Destroying temporary cubebox (templateID=%s)...", templateID)
 	if err := storage.ValidateStagedPackage(backend, layout.MetaWork, true); err != nil {
@@ -554,6 +555,7 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 	rsp.KernelVersion = versions.Kernel
 	rsp.ShimVersion = versions.Shim
 	rsp.EnvdVersion = envdVersion
+	rsp.EnvdSandboxMode = envdSandboxMode
 
 	// Persist the catalog entry so subsequent create-from-template and
 	// CleanupTemplate calls can resolve physical refs locally. The build

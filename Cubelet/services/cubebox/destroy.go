@@ -29,6 +29,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/container/rootfs"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/container/runc"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/mmds"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ret"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/taskio"
@@ -130,6 +131,14 @@ func (l *local) Destroy(ctx context.Context, opts *workflow.DestroyContext) (err
 
 	sb.Lock()
 	defer sb.Unlock()
+	// Destroy and pause (keep_tombstone) both tear the guest down: stop
+	// answering metadata for its IP. Delete is owner-checked, so an IP that
+	// was already reused keeps its new entry.
+	defer func() {
+		if err == nil {
+			mmds.Default().Delete(sb.IP, sb.ID)
+		}
+	}()
 
 	if opts.BaseWorkflowInfo.IsRollBack && !keepCubebox {
 		if sb.UserMarkDeletedTime == nil {
