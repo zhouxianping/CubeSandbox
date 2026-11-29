@@ -308,6 +308,11 @@ func (h *DestroySandboxTaskHandler) HandleTask(ctx context.Context, t *Task) err
 				log.G(ctx).Errorf("DeleteSandboxProxyMap:%+v", err)
 				return ret.Errorf(errorcode.ErrorCode_MasterRateLimitedError, "DeleteSandboxProxyMap failed: %s", err.Error())
 			}
+			// Best-effort: a leftover token belongs to a sandbox that no
+			// longer exists and opens nothing.
+			if err := localcache.DeleteSandboxEnvdToken(ctx, req.GetSandboxID()); err != nil {
+				log.G(ctx).Warnf("delete envd access token of %s: %v", req.GetSandboxID(), err)
+			}
 			localcache.DeleteSandboxCache(req.GetSandboxID())
 			if err := runAfterDestroyTaskSuccessHook(ctx, req.GetSandboxID()); err != nil {
 				log.G(ctx).Warnf("release snapshot runtime refs after destroy failed: %v", err)

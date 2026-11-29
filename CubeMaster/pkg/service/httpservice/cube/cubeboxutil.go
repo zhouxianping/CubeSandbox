@@ -300,11 +300,13 @@ func applyTemplateAnnotationsAndLabels(reqIn *types.CreateCubeSandboxReq, reqOut
 		}
 		maps.Copy(reqOut.Labels, reqIn.Labels)
 	}
-	if v := strings.TrimSpace(reqOut.Annotations[constants.CubeAnnotationComponentEnvdVersion]); v != "" {
-		if reqOut.Labels == nil {
-			reqOut.Labels = make(map[string]string)
+	for _, key := range []string{constants.CubeAnnotationComponentEnvdVersion, constants.CubeAnnotationComponentEnvdSandboxMode} {
+		if v := strings.TrimSpace(reqOut.Annotations[key]); v != "" {
+			if reqOut.Labels == nil {
+				reqOut.Labels = make(map[string]string)
+			}
+			reqOut.Labels[key] = v
 		}
-		reqOut.Labels[constants.CubeAnnotationComponentEnvdVersion] = v
 	}
 	// Mirror the alias onto labels so sandbox reads can promote it back.
 	if v := strings.TrimSpace(reqOut.Annotations[constants.CubeAnnotationAppSnapshotTemplateAlias]); v != "" {

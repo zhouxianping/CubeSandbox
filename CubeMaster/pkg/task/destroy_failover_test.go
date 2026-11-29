@@ -62,6 +62,7 @@ func TestCreateFailoverDestroyMissingNode(t *testing.T) {
 				return &cubebox.DestroyCubeSandboxResponse{Ret: &ec.Ret{RetCode: ec.ErrorCode_Success}}, nil
 			})
 			p.ApplyFunc(localcache.DeleteSandboxProxyMap, func(context.Context, string) error { proxyDeletes++; return nil })
+			p.ApplyFunc(localcache.DeleteSandboxEnvdToken, func(context.Context, string) error { return nil })
 			p.ApplyFunc(localcache.DeleteSandboxCache, func(string) { cacheDeletes++ })
 			p.ApplyFunc(runAfterDestroyTaskSuccessHook, func(context.Context, string) error { hooks++; return nil })
 

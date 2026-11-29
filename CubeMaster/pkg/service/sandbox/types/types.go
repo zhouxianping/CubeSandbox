@@ -145,8 +145,12 @@ type CreateCubeSandboxRes struct {
 	HostIP           string `json:"host_ip,omitempty"`
 	// TrafficAccessToken is populated only when the request set
 	// CubeNetworkConfig.AllowPublicTraffic = false. Empty otherwise.
-	TrafficAccessToken string            `json:"traffic_access_token,omitempty"`
-	ExtInfo            map[string]string `json:"ext_info,omitempty"`
+	TrafficAccessToken string `json:"traffic_access_token,omitempty"`
+	// EnvdAccessToken is the sandbox's envd access token (X-Access-Token).
+	// Set on every successful cubebox create; envd enforces it only when the
+	// template's envd runs in sandbox mode.
+	EnvdAccessToken string            `json:"envd_access_token,omitempty"`
+	ExtInfo         map[string]string `json:"ext_info,omitempty"`
 }
 
 type Resource struct {
@@ -686,6 +690,8 @@ type SandboxData struct {
 	CubeNetworkConfig *CubeNetworkConfig `json:"cube_network_config,omitempty"`
 	// One of the EndAtStatus* constants; empty when the spec was not read.
 	EndAtStatus string `json:"end_at_status,omitempty"`
+	// EnvdAccessToken is filled only for a single-sandbox info lookup.
+	EnvdAccessToken string `json:"envd_access_token,omitempty"`
 }
 
 // MarshalJSON scrubs egress rules on the wire; see SandboxBriefData.

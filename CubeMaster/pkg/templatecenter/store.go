@@ -763,12 +763,13 @@ func createTemplateReplicasOnNodes(ctx context.Context, templateID string, req *
 			telemetry.End(slotSpan, nil)
 			defer func() { <-sem }()
 
-			replica, envdVersion := createReplicaOnNode(ctx, target, templateID, req, opts)
+			replica, envd := createReplicaOnNode(ctx, target, templateID, req, opts)
 			lock.Lock()
 			replicas = append(replicas, replica)
 			envdVersions = append(envdVersions, nodeEnvdVersion{
-				NodeID:  target.ID(),
-				Version: envdVersion,
+				NodeID:      target.ID(),
+				Version:     envd.Version,
+				SandboxMode: envd.SandboxMode,
 			})
 			lock.Unlock()
 
@@ -815,12 +816,56 @@ func createTemplateReplicasOnNodes(ctx context.Context, templateID string, req *
 			log.G(ctx).Warnf("persist template envd version fail, template=%s err=%v", templateID, err)
 		}
 	}
+	if mode := convergeEnvdSandboxMode(ctx, envdVersions); mode != "" {
+		if err := persistTemplateAnnotation(ctx, templateID, constants.CubeAnnotationComponentEnvdSandboxMode, mode); err != nil {
+			log.G(ctx).Warnf("persist template envd sandbox mode fail, template=%s err=%v", templateID, err)
+		}
+	}
 	return replicas, persistErr
 }
 
 type nodeEnvdVersion struct {
-	NodeID  string
-	Version string
+	NodeID      string
+	Version     string
+	SandboxMode string
+}
+
+// replicaEnvd is what one node's AppSnapshot reported about the template's envd.
+type replicaEnvd struct {
+	Version     string
+	SandboxMode string
+}
+
+// sanitizeEnvdSandboxMode keeps only the two values the marker can hold.
+func sanitizeEnvdSandboxMode(mode string) string {
+	switch mode = strings.TrimSpace(mode); mode {
+	case "true", "false":
+		return mode
+	default:
+		return ""
+	}
+}
+
+// convergeEnvdSandboxMode picks the template-level envd sandbox mode. Every
+// node runs the same image, so the values should agree; if they do not,
+// "false" wins: Cubelet only sends the access token when it is "true", and an
+// -isnotfc envd would reject the token swap a clone needs.
+func convergeEnvdSandboxMode(ctx context.Context, versions []nodeEnvdVersion) string {
+	chosen := ""
+	for _, item := range versions {
+		switch item.SandboxMode {
+		case "false":
+			if chosen == "true" {
+				log.G(ctx).Warnf("envd sandbox mode mismatch across nodes: node=%s reports false", item.NodeID)
+			}
+			chosen = "false"
+		case "true":
+			if chosen == "" {
+				chosen = "true"
+			}
+		}
+	}
+	return chosen
 }
 
 // convergeEnvdVersion picks a single template-level envd version from the
@@ -849,8 +894,15 @@ func convergeEnvdVersion(ctx context.Context, versions []nodeEnvdVersion) string
 // invalidates the cached request so new sandboxes inherit the annotation. It is
 // idempotent: a no-op when the annotation already holds the same value.
 func persistTemplateEnvdVersion(ctx context.Context, templateID, version string) error {
-	version = sanitizeEnvdVersion(version)
-	if templateID == "" || version == "" {
+	return persistTemplateAnnotation(ctx, templateID, constants.CubeAnnotationComponentEnvdVersion, sanitizeEnvdVersion(version))
+}
+
+// persistTemplateAnnotation sets one annotation in the request_json of a
+// snapshot record or template definition (read-modify-write under the
+// template write lock) and drops the cached request. No-op when the value is
+// empty or already present.
+func persistTemplateAnnotation(ctx context.Context, templateID, key, value string) error {
+	if templateID == "" || value == "" {
 		return nil
 	}
 	// Serialize the request_json read-modify-write against concurrent template
@@ -864,10 +916,10 @@ func persistTemplateEnvdVersion(ctx context.Context, templateID, version string)
 			if req.Annotations == nil {
 				req.Annotations = make(map[string]string)
 			}
-			if req.Annotations[constants.CubeAnnotationComponentEnvdVersion] == version {
+			if req.Annotations[key] == value {
 				return nil
 			}
-			req.Annotations[constants.CubeAnnotationComponentEnvdVersion] = version
+			req.Annotations[key] = value
 			payload, err := json.Marshal(req)
 			if err != nil {
 				return err
@@ -891,10 +943,10 @@ func persistTemplateEnvdVersion(ctx context.Context, templateID, version string)
 		if req.Annotations == nil {
 			req.Annotations = make(map[string]string)
 		}
-		if req.Annotations[constants.CubeAnnotationComponentEnvdVersion] == version {
+		if req.Annotations[key] == value {
 			return nil
 		}
-		req.Annotations[constants.CubeAnnotationComponentEnvdVersion] = version
+		req.Annotations[key] = value
 		payload, err := json.Marshal(req)
 		if err != nil {
 			return err
@@ -903,13 +955,13 @@ func persistTemplateEnvdVersion(ctx context.Context, templateID, version string)
 			return err
 		}
 		// Drop the stale cache entry so the next GetTemplateRequest reloads the
-		// definition (now carrying the envd annotation) from the database.
+		// definition (now carrying the annotation) from the database.
 		templateDefinitionCache.Delete(templateID)
 		return nil
 	})
 }
 
-func createReplicaOnNode(ctx context.Context, target *node.Node, templateID string, req *sandboxtypes.CreateCubeSandboxReq, opts replicaRunOptions) (ReplicaStatus, string) {
+func createReplicaOnNode(ctx context.Context, target *node.Node, templateID string, req *sandboxtypes.CreateCubeSandboxReq, opts replicaRunOptions) (ReplicaStatus, replicaEnvd) {
 	replica := ReplicaStatus{
 		NodeID:          target.ID(),
 		NodeIP:          target.HostIP(),
@@ -934,7 +986,7 @@ func createReplicaOnNode(ctx context.Context, target *node.Node, templateID stri
 		telemetry.End(rpcSpan, err)
 		replica.Phase = ReplicaPhaseFailed
 		replica.ErrorMessage = err.Error()
-		return replica, ""
+		return replica, replicaEnvd{}
 	}
 	if constants.IsJFSBackend(storageBackendFromCreate(nodeReq)) &&
 		strings.EqualFold(strings.TrimSpace(nodeReq.Annotations[constants.CubeAnnotationsAppSnapshotCreate]), "true") {
@@ -943,7 +995,7 @@ func createReplicaOnNode(ctx context.Context, target *node.Node, templateID stri
 			replica.Phase = ReplicaPhaseFailed
 			replica.ErrorMessage = "jfs template variant requires node host facts"
 			telemetry.End(rpcSpan, errors.New(replica.ErrorMessage))
-			return replica, ""
+			return replica, replicaEnvd{}
 		}
 		variantID, _, ok := hostcompat.TemplateVariantID(
 			logicalID, target.HostFacts.CPUIDHash, target.HostFacts.HostKernelRelease,
@@ -952,7 +1004,7 @@ func createReplicaOnNode(ctx context.Context, target *node.Node, templateID stri
 			replica.Phase = ReplicaPhaseFailed
 			replica.ErrorMessage = "jfs template variant requires cpuid_hash and host_kernel_release"
 			telemetry.End(rpcSpan, errors.New(replica.ErrorMessage))
-			return replica, ""
+			return replica, replicaEnvd{}
 		}
 		nodeReq.Annotations[constants.CubeAnnotationJFSTemplateVariantID] = variantID
 		nodeReq.Annotations[constants.CubeAnnotationJFSTemplateVariantPolicy] = hostcompat.VariantPolicyV1
@@ -964,7 +1016,7 @@ func createReplicaOnNode(ctx context.Context, target *node.Node, templateID stri
 		telemetry.End(rpcSpan, err)
 		replica.Phase = ReplicaPhaseFailed
 		replica.ErrorMessage = err.Error()
-		return replica, ""
+		return replica, replicaEnvd{}
 	}
 	rsp, err := cubelet.AppSnapshot(rpcCtx, cubelet.GetCubeletAddr(target.HostIP()), &cubeboxv1.AppSnapshotRequest{
 		CreateRequest: cubeletReq,
@@ -975,7 +1027,7 @@ func createReplicaOnNode(ctx context.Context, target *node.Node, templateID stri
 		telemetry.End(rpcSpan, err)
 		replica.Phase = ReplicaPhaseFailed
 		replica.ErrorMessage = err.Error()
-		return replica, ""
+		return replica, replicaEnvd{}
 	}
 	telemetry.EndWithCode(rpcSpan, int(rsp.GetRet().GetRetCode()))
 	if rsp.GetRet() == nil || int(rsp.GetRet().GetRetCode()) != int(errorcode.ErrorCode_Success) {
@@ -985,12 +1037,15 @@ func createReplicaOnNode(ctx context.Context, target *node.Node, templateID stri
 		} else {
 			replica.ErrorMessage = "empty appsnapshot response"
 		}
-		return replica, ""
+		return replica, replicaEnvd{}
 	}
 	replica.Status = ReplicaStatusReady
 	replica.Phase = ReplicaPhaseReady
 	bindGuestVersionToReplica(&replica, rsp.GetGuestImageVersion(), rsp.GetAgentVersion(), rsp.GetKernelVersion(), rsp.GetShimVersion())
-	envdVersion := sanitizeEnvdVersion(rsp.GetEnvdVersion())
+	envd := replicaEnvd{
+		Version:     sanitizeEnvdVersion(rsp.GetEnvdVersion()),
+		SandboxMode: sanitizeEnvdSandboxMode(rsp.GetEnvdSandboxMode()),
+	}
 	// v4: AppSnapshot replica is "thin" -- physical refs are owned by cubelet's
 	// local catalog. Master only persists control-plane state (status / phase /
 	// last job / error) so we deliberately ignore SnapshotPath/RootfsVol/
@@ -998,7 +1053,7 @@ func createReplicaOnNode(ctx context.Context, target *node.Node, templateID stri
 	replica.LastErrorPhase = ""
 	replica.CleanupRequired = false
 	replica.ErrorMessage = ""
-	return replica, envdVersion
+	return replica, envd
 }
 
 func summarizeStatus(replicas []ReplicaStatus) (status string, lastError string) {

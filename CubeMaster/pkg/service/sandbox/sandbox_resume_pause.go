@@ -540,6 +540,16 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 		}
 	}
 	fillResumeRecreateFields(ctx, req.SandboxID, cubeletReq, createReq)
+	// The restored envd still holds this token. The target node publishes its
+	// hash to MMDS and keeps it for restarts; a resume without it would leave
+	// a later envd restart open to an unauthorized token reset.
+	envdToken, err := LookupEnvdAccessToken(ctx, req.SandboxID)
+	if err != nil {
+		rsp.Ret.RetCode = int(errorcode.ErrorCode_DBError)
+		rsp.Ret.RetMsg = err.Error()
+		return rsp
+	}
+	cubeletReq.EnvdAccessToken = envdToken
 
 	calleeEndpoint := cubelet.GetCubeletAddr(targetIP)
 	if crossNode {

@@ -47,7 +47,7 @@ func SandboxInfo(ctx context.Context, req *types.GetCubeSandboxReq) (rsp *types.
 	}
 	defer func() {
 		if log.IsDebug() {
-			log.G(ctx).Debugf("GetSandboxInfo_rsp:%+v", utils.InterfaceToString(rsp))
+			log.G(ctx).Debugf("GetSandboxInfo_rsp:%+v", utils.InterfaceToString(redactSandboxInfoRes(rsp)))
 		} else if rsp.Ret.RetCode != int(errorcode.ErrorCode_Success) {
 			log.G(ctx).WithFields(map[string]interface{}{
 				"RetCode": int64(rsp.Ret.RetCode),
@@ -77,6 +77,10 @@ func SandboxInfo(ctx context.Context, req *types.GetCubeSandboxReq) (rsp *types.
 			return
 		}
 	}
+
+	// Runs after every successful single-sandbox lookup, paused ones included:
+	// a client resuming or reconnecting needs the token again.
+	defer attachEnvdAccessToken(ctx, req, rsp)
 
 	// Pause binding overlays status onto the node view. It does not replace
 	// identity fields. A shimless binding whose node cannot be asked is

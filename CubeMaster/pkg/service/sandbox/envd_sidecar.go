@@ -43,7 +43,9 @@ func wrapEntrypointForEnvd(c *types.Container) {
 	originalCmd := buildOriginalCommand(c)
 	c.Command = []string{"/bin/sh", "-c"}
 	c.Args = []string{
-		fmt.Sprintf(`%s -isnotfc >/var/log/envd.log 2>&1 & exec "$@"`, constants.CubeEnvdInImagePath),
+		// No -isnotfc: in sandbox mode envd checks access-token changes against
+		// the metadata service, which a clone needs to swap in its own token.
+		fmt.Sprintf(`%s >/var/log/envd.log 2>&1 & exec "$@"`, constants.CubeEnvdInImagePath),
 		"--",
 	}
 	c.Args = append(c.Args, originalCmd...)

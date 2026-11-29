@@ -162,6 +162,7 @@ func setupDestroyFixture(t *testing.T) *destroyFixture {
 	})
 	p.ApplyFunc(pausesnap.TryDeletePaused, func(context.Context, string, string, string) (bool, error) { return false, nil })
 	p.ApplyFunc(localcache.DeleteSandboxProxyMap, func(context.Context, string) error { f.order = append(f.order, "proxy-delete"); return f.proxyErr })
+	p.ApplyFunc(localcache.DeleteSandboxEnvdToken, func(context.Context, string) error { return nil })
 	p.ApplyFunc(cubelet.Destroy, func(context.Context, string, *cubebox.DestroyCubeSandboxRequest) (*cubebox.DestroyCubeSandboxResponse, error) {
 		f.nodeCalls++
 		f.order = append(f.order, "node-destroy")

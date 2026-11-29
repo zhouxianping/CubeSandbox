@@ -1201,6 +1201,7 @@ func safePrintCreateCubeSandboxRes(rsp *types.CreateCubeSandboxRes) string {
 		HostID:             rsp.HostID,
 		HostIP:             rsp.HostIP,
 		TrafficAccessToken: redactToken(rsp.TrafficAccessToken),
+		EnvdAccessToken:    redactToken(rsp.EnvdAccessToken),
 		ExtInfo:            rsp.ExtInfo,
 	}
 	return utils.InterfaceToString(tmp)

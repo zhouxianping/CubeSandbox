@@ -108,13 +108,13 @@ func TestCreateTemplateReplicasCleansUntrackedPhysicalVariant(t *testing.T) {
 	patches.ApplyFunc(templateBuildTargets, func(string, bool, []*node.Node) []*node.Node {
 		return []*node.Node{target}
 	})
-	patches.ApplyFunc(createReplicaOnNode, func(context.Context, *node.Node, string, *sandboxtypes.CreateCubeSandboxReq, replicaRunOptions) (ReplicaStatus, string) {
+	patches.ApplyFunc(createReplicaOnNode, func(context.Context, *node.Node, string, *sandboxtypes.CreateCubeSandboxReq, replicaRunOptions) (ReplicaStatus, replicaEnvd) {
 		return ReplicaStatus{
 			NodeID:            target.ID(),
 			NodeIP:            target.HostIP(),
 			Status:            ReplicaStatusReady,
 			TemplateVariantID: "tpl-a-hf1-deadbeef",
-		}, ""
+		}, replicaEnvd{}
 	})
 	patches.ApplyFunc(UpsertReplica, func(context.Context, string, string, ReplicaStatus) error {
 		return errors.New("database unavailable")

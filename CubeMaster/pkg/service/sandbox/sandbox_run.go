@@ -514,7 +514,7 @@ func (c *createSandboxContext) dealSuccResult() {
 		//     the error internally and returns nothing); it never
 		//     short-circuits the create reply.
 		g := new(errgroup.Group)
-		var redisErr error
+		var redisErr, tokenErr error
 		g.Go(func() error {
 			redisStart := time.Now()
 			_, span := telemetry.Start(c.ctx, telemetry.SpanCreateRedis)
@@ -524,6 +524,10 @@ func (c *createSandboxContext) dealSuccResult() {
 			redisErr = c.setProxyToRedis()
 			c.redisCost = time.Since(redisStart)
 			return redisErr
+		})
+		g.Go(func() error {
+			tokenErr = c.persistEnvdAccessToken()
+			return tokenErr
 		})
 		g.Go(func() error {
 			specStart := time.Now()
@@ -536,6 +540,13 @@ func (c *createSandboxContext) dealSuccResult() {
 		_ = g.Wait()
 		if redisErr != nil {
 			c.setMasterRsp(int(errorcode.ErrorCode_DBError), fmt.Sprintf("setProxyToRedis fail:%s", redisErr))
+		}
+		if tokenErr != nil {
+			c.setMasterRsp(int(errorcode.ErrorCode_DBError), fmt.Sprintf("persist envd access token fail:%s", tokenErr))
+		}
+		if redisErr == nil && tokenErr == nil {
+			// Expose the token only once Master can hand it back later.
+			c.masterRsp.EnvdAccessToken = c.cubeletReq.GetEnvdAccessToken()
 		}
 
 		c.setMasterRsp(int(c.cubeletRsp.GetRet().GetRetCode()), c.cubeletRsp.GetRet().GetRetMsg())
@@ -849,6 +860,16 @@ func (c *createSandboxContext) newContext(ctx context.Context, req *types.Create
 	cubeletReq, err := ConstructCubeletReq(ctx, req)
 	if err != nil {
 		return err
+	}
+	if cubeletReq.GetInstanceType() == cubebox.InstanceType_cubebox.String() {
+		// Every user sandbox (create, clone, fork, from snapshot) gets a fresh
+		// token. Template builds go through AppSnapshot, not here, so the
+		// memory images they produce never carry one.
+		token, err := newEnvdAccessToken()
+		if err != nil {
+			return ret.Errorf(errorcode.ErrorCode_MasterInternalError, "generate envd access token: %v", err)
+		}
+		cubeletReq.EnvdAccessToken = token
 	}
 	c.cubeletReq = cubeletReq
 

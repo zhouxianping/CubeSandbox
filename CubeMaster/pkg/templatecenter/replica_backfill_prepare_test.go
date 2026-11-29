@@ -212,7 +212,7 @@ func (f *backfillPrepareFixture) stub(t *testing.T) {
 		f.mu.Unlock()
 		return targets, int32(len(targets)), int32(len(targets)), f.distFailed, f.distErr
 	}
-	backfillCreateReplica = func(_ context.Context, target *node.Node, templateID string, req *sandboxtypes.CreateCubeSandboxReq, opts replicaRunOptions) (ReplicaStatus, string) {
+	backfillCreateReplica = func(_ context.Context, target *node.Node, templateID string, req *sandboxtypes.CreateCubeSandboxReq, opts replicaRunOptions) (ReplicaStatus, replicaEnvd) {
 		f.record("snapshot:" + target.ID())
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -237,12 +237,12 @@ func (f *backfillPrepareFixture) stub(t *testing.T) {
 			replica.LastErrorPhase = ReplicaPhaseFailed
 			replica.CleanupRequired = true
 			replica.ErrorMessage = msg
-			return replica, ""
+			return replica, replicaEnvd{}
 		}
 		replica.Status = ReplicaStatusReady
 		replica.Phase = ReplicaPhaseReady
 		replica.CleanupRequired = false
-		return replica, ""
+		return replica, replicaEnvd{}
 	}
 	backfillUpsertReplica = func(_ context.Context, templateID, instanceType string, replica ReplicaStatus) error {
 		f.mu.Lock()

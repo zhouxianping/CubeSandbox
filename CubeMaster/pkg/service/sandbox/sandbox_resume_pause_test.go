@@ -73,6 +73,7 @@ func TestResumeFromPauseReservesSharedPluginVolume(t *testing.T) {
 		require.NotNil(t, admit, "Resume must reserve the volume before dispatch")
 		require.NoError(t, admit())
 		require.Empty(t, req.GetVolumes(), "Resume sends a thin request")
+		require.Equal(t, "tok-resume", req.GetEnvdAccessToken(), "Resume carries the stored envd token")
 		require.JSONEq(t, `[{"name":"shared","driver":"s3","private_data":"current"}]`, req.GetAnnotations()[AnnotationPluginVolumeSources])
 		_, err := admission.BeginDelete(ctx, db, row.ID)
 		require.ErrorIs(t, err, admission.ErrBusy)
@@ -115,6 +116,7 @@ func TestResumeFromPauseReservesSharedPluginVolume(t *testing.T) {
 		return nil
 	}
 
+	stubEnvdTokenStore(t, nil)["sb-shared"] = "tok-resume"
 	req := &types.UpdateRequest{RequestID: "req-resume", SandboxID: "sb-shared"}
 	res := resumeFromPauseSnapshot(ctx, req, "127.0.0.1")
 	require.Equal(t, int(cubeleterrorcode.ErrorCode_InvalidParamFormat), res.Ret.RetCode)

@@ -146,6 +146,11 @@ const (
 	// CubeAnnotationComponentEnvdVersion carries the real envd semantic version
 	// collected at template-creation time and propagated to sandbox instances.
 	CubeAnnotationComponentEnvdVersion = "cube.master.components.envd.version"
+	// CubeAnnotationComponentEnvdSandboxMode is "true" when the template's envd
+	// runs without -isnotfc and therefore checks access-token changes against
+	// the metadata service. Collected at template build (/run/e2b/.E2B_SANDBOX)
+	// and inherited by sandboxes and snapshots like the envd version.
+	CubeAnnotationComponentEnvdSandboxMode = "cube.master.components.envd.sandbox-mode"
 	// Component version annotations (dir name → version string).
 	CubeAnnotationComponentCubeShimVersion   = "cube.master.components.cube-shim.version"
 	CubeAnnotationComponentCubeKernelVersion = "cube.master.components.cube-kernel-scf.version"

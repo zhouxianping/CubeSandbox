@@ -95,6 +95,14 @@ func LockSandbox(sandboxID string) string {
 	return join(Prefix, Version, ScopeMaster, "lock", "sandbox", sandboxID)
 }
 
+// SandboxEnvdToken is the per-sandbox envd access token (plain string),
+// private to CubeMaster. It has no TTL: a long-paused sandbox still needs it
+// on resume, so it is deleted with the sandbox.
+// Format: cube:v1:master:sandbox:envd-token:{sandboxID}
+func SandboxEnvdToken(sandboxID string) string {
+	return join(Prefix, Version, ScopeMaster, "sandbox", "envd-token", sandboxID)
+}
+
 // ---- legacy key builders (read fallback / delete cleanup only) ----
 
 // LegacyNodeMetric is the bare node ID used before namespacing.
