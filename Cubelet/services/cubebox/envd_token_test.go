@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	neturl "net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
@@ -19,7 +21,10 @@ import (
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/mmds"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/restartpolicy"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/storage/cow"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
 
@@ -191,4 +196,109 @@ func TestRunRequestLogsRedactEnvdAccessToken(t *testing.T) {
 	assert.Equal(t, "tok-secret", req.GetEnvdAccessToken(), "the request itself must stay intact")
 	plain := &cubebox.RunCubeSandboxRequest{RequestID: "req-2"}
 	assert.Same(t, plain, redactRunRequest(plain))
+}
+
+// pauseSpecFixture writes a pause sandbox_spec.json into a temporary directory
+// and registers an XFS catalog entry pointing at it, so
+// expandPauseSnapshotPackage can be exercised without a real snapshot backend.
+// The returned annotations are what a Master-thin Resume request carries.
+func pauseSpecFixture(t *testing.T, snapID string, packed *cubebox.RunCubeSandboxRequest) map[string]string {
+	t.Helper()
+	metaDir := filepath.Join(t.TempDir(), "metadata")
+	entry := &storage.SnapshotCatalogEntry{
+		SnapshotID:   snapID,
+		SnapshotPath: filepath.Dir(metaDir),
+		MetaDir:      metaDir,
+		Backend:      cow.BackendXFS,
+		Kind:         storage.CatalogKindPauseSnapshot,
+	}
+	require.NoError(t, storage.WriteSnapshotCatalogFor(cow.BackendXFS, entry))
+	t.Cleanup(func() { storage.DeleteSnapshotCatalog(snapID) })
+
+	body, err := json.Marshal(packed)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(metaDir, "sandbox_spec.json"), body, 0o644))
+
+	return map[string]string{
+		constants.MasterAnnotationPauseSnapshotID: snapID,
+		constants.MasterAnnotationStorageBackend:  cow.BackendXFS,
+	}
+}
+
+// A cross-node Resume replaces the whole request with the packed spec, which
+// deliberately never contains the envd token. The token only survives because
+// expandPauseSnapshotPackage puts Master's thin-request value back.
+func TestExpandPauseSnapshotPackageRestoresEnvdAccessToken(t *testing.T) {
+	ann := pauseSpecFixture(t, "snap-resume-token", &cubebox.RunCubeSandboxRequest{
+		RequestID:  "req-packed",
+		Containers: []*cubebox.ContainerConfig{{Id: "c1", Name: "main"}},
+		Annotations: map[string]string{
+			"kept": "yes",
+		},
+		// No EnvdAccessToken: the pause package never carries it.
+	})
+	ann[constants.MasterAnnotationDesiredSandboxID] = "sb-1"
+
+	thin := &cubebox.RunCubeSandboxRequest{
+		RequestID:       "req-thin",
+		EnvdAccessToken: "tok-resume",
+		Annotations:     ann,
+	}
+	require.NoError(t, expandPauseSnapshotPackage(thin))
+
+	assert.Equal(t, "tok-resume", thin.GetEnvdAccessToken(),
+		"the token must come from Master's thin request, not the pause package")
+	assert.Equal(t, "req-thin", thin.GetRequestID(), "the packed request ID must not win")
+	assert.Equal(t, "yes", thin.GetAnnotations()["kept"])
+	require.Len(t, thin.GetContainers(), 1)
+}
+
+// Resume stores the expanded request as the new OriginalRequest when a restart
+// policy is configured. The token must be in it, otherwise a restart would
+// bring up a fresh envd with no token, leaving it unprotected.
+func TestResumeOriginalRequestKeepsEnvdAccessToken(t *testing.T) {
+	const (
+		sid       = "sb-resume-orig"
+		snapID    = "snap-resume-orig"
+		envdToken = "tok-resume-orig"
+	)
+	// Before pause the sandbox's OriginalRequest holds the token (kept for
+	// restarts), and the pause package derived from it drops the token.
+	sb := &cubeboxstore.CubeBox{
+		Metadata:           cubeboxstore.Metadata{ID: sid, SandboxID: sid},
+		FirstContainerName: "c1",
+		ContainersMap: &cubeboxstore.ContainersMap{
+			ContainerMap: map[string]*cubeboxstore.Container{
+				"c1": {Metadata: cubeboxstore.Metadata{
+					ID: "c1", Name: "main", Config: &cubebox.ContainerConfig{Id: "c1", Name: "main"},
+				}},
+			},
+		},
+	}
+	require.NoError(t, sb.SetOriginalRequest(&cubebox.RunCubeSandboxRequest{
+		RestartPolicy:   restartpolicy.OnFailure,
+		EnvdAccessToken: envdToken,
+	}))
+	spec := buildPauseSandboxSpec(sb, "req-pause")
+	require.Empty(t, spec.GetEnvdAccessToken())
+	require.Equal(t, restartpolicy.OnFailure, spec.GetRestartPolicy())
+
+	ann := pauseSpecFixture(t, snapID, spec)
+	ann[constants.MasterAnnotationDesiredSandboxID] = sid
+	thin := &cubebox.RunCubeSandboxRequest{
+		RequestID:       "req-resume",
+		EnvdAccessToken: envdToken,
+		Annotations:     ann,
+	}
+	require.NoError(t, expandPauseSnapshotPackage(thin))
+	require.Equal(t, envdToken, thin.GetEnvdAccessToken())
+
+	// This is what createContainers does for a policy-bearing resume.
+	require.NoError(t, sb.SetOriginalRequest(thin))
+	orig, err := sb.CopyOriginalRequest()
+	require.NoError(t, err)
+	assert.Equal(t, envdToken, orig.GetEnvdAccessToken(),
+		"a restart after resume must find the token again")
+	assert.Equal(t, restartpolicy.OnFailure, orig.GetRestartPolicy())
+	assert.Equal(t, "req-resume", orig.GetRequestID())
 }

@@ -139,7 +139,7 @@ func (s *service) collectEnvdVersion(ctx context.Context, sandboxID string) stri
 	logger := log.G(ctx).WithField("sandboxID", sandboxID)
 	version := envdSemverRe.FindString(out)
 	if version == "" {
-		logger.Warnf("collect envd version: no semver in output")
+		logger.Warnf("collect envd version: no semver in output (out=%q)", out)
 		return ""
 	}
 	logger.Infof("collect envd version: %s", version)
@@ -150,24 +150,44 @@ func (s *service) collectEnvdVersion(ctx context.Context, sandboxID string) stri
 // it runs in sandbox mode and checks access-token changes against MMDS.
 const envdSandboxMarker = "/run/e2b/.E2B_SANDBOX"
 
+const (
+	// envd starts in the background from the container entrypoint, with no
+	// ordering guarantee against the template's declared readiness probe
+	// (which watches the app server, not envd's 49983). Poll briefly for the
+	// marker so a snapshot taken right after readiness still captures it.
+	envdMarkerProbeAttempts = 10
+	envdMarkerProbeInterval = 300 * time.Millisecond
+)
+
 // collectEnvdSandboxMode reads envd's sandbox marker inside the guest. It
 // returns "true" or "false", or "" when the marker is missing or unreadable
 // (no envd, an envd that predates the marker, or a failed probe). Callers
 // must treat "" like "false". Best-effort in the same way as
 // collectEnvdVersion.
 func (s *service) collectEnvdSandboxMode(ctx context.Context, sandboxID string) string {
-	out, ok := s.execGuestProbe(ctx, sandboxID, "collect envd sandbox mode", []string{"cat", envdSandboxMarker})
-	if !ok {
-		return ""
+	logger := log.G(ctx).WithField("sandboxID", sandboxID)
+	for attempt := 0; attempt < envdMarkerProbeAttempts; attempt++ {
+		out, ok := s.execGuestProbe(ctx, sandboxID, "collect envd sandbox mode", []string{"cat", envdSandboxMarker})
+		switch mode := strings.TrimSpace(out); {
+		case ok && mode == "true", ok && mode == "false":
+			logger.Infof("collect envd sandbox mode: %s (attempt %d)", mode, attempt+1)
+			return mode
+		default:
+			// The marker may not exist yet because envd starts in the
+			// background. Keep the last output for diagnostics.
+			if attempt == envdMarkerProbeAttempts-1 {
+				logger.Warnf("collect envd sandbox mode: unexpected marker content after %d attempts (out=%q, ok=%v)",
+					envdMarkerProbeAttempts, out, ok)
+				return ""
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return ""
+		case <-time.After(envdMarkerProbeInterval):
+		}
 	}
-	switch mode := strings.TrimSpace(out); mode {
-	case "true", "false":
-		log.G(ctx).WithField("sandboxID", sandboxID).Infof("collect envd sandbox mode: %s", mode)
-		return mode
-	default:
-		log.G(ctx).WithField("sandboxID", sandboxID).Warnf("collect envd sandbox mode: unexpected marker content")
-		return ""
-	}
+	return ""
 }
 
 // execGuestProbe runs args in the guest of sandboxID with the main

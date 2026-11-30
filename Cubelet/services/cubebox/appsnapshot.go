@@ -376,6 +376,20 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 		return rsp, nil
 	}
 
+	// Collect envd facts before freezing. envd starts in the background and the
+	// template's declared readiness probe watches the app server, not envd's
+	// 49983, so its marker (/run/e2b/.E2B_SANDBOX) may not exist yet at this
+	// point: collectEnvdSandboxMode polls briefly for it. After the snapshot
+	// the guest comes back from a memory image, where a late-written marker
+	// would not appear.
+	envdVersion := s.collectEnvdVersion(frozenCtx, sandboxID)
+	envdSandboxMode := s.collectEnvdSandboxMode(frozenCtx, sandboxID)
+	// The probe's stdio is relayed over a vsock whose teardown is asynchronous.
+	// Freezing before it closes leaves a half-open connection in the snapshot,
+	// which stalls agent RPCs after restore (#1803). The 50ms grace lets the
+	// shim finish dropping the stream before capture.
+	time.Sleep(50 * time.Millisecond)
+
 	// The legacy sequence: capture memory with the cube-runtime CLI, then commit
 	// rootfs. Used both as the ordinary path for a shim below the coordinated
 	// boundary and as the one-shot retry described below.
@@ -467,13 +481,6 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 		rsp.Ret.RetMsg = fmt.Sprintf("failed to resume sandbox after snapshot: %v", resumeErr)
 		return rsp, nil
 	}
-
-	// Collect the envd version after the snapshot rather than before. The
-	// probe exec carries the shim's internal probe exec-ID, which bypasses
-	// the app-snapshot exec gate, and both capture paths resume the guest
-	// before returning here, so the probe can still run.
-	envdVersion := s.collectEnvdVersion(ctx, sandboxID)
-	envdSandboxMode := s.collectEnvdSandboxMode(ctx, sandboxID)
 
 	stepLog.Infof("Step 5: Destroying temporary cubebox (templateID=%s)...", templateID)
 	if err := storage.ValidateStagedPackage(backend, layout.MetaWork, true); err != nil {
