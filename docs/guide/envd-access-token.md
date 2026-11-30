@@ -65,9 +65,36 @@ Without it a protected envd answers `401`. `GET /health` stays open.
 
 ## Known limits
 
-- A guest that restarts envd in place (rather than through Cubelet's restart
-  policy) leaves it without a token until the next `/init`. The metadata
-  service still prevents anyone from setting a different token.
-- A snapshot committed from a sandbox contains that sandbox's token in its
-  memory image. Sandboxes created from it get their own token, but anyone who
-  can read the snapshot storage can recover the source sandbox's token.
+- **Mixed-version cluster.** A template whose envd expects the metadata
+  service, scheduled on a node that has not been upgraded, waits for the
+  metadata lookup to time out on every `/init`. There is no technical fallback;
+  follow the upgrade order above.
+- **Snapshot carries the source token.** A snapshot committed from a sandbox
+  contains that sandbox's token in its memory image. Sandboxes created from it
+  get their own token, but anyone who can read the snapshot storage can recover
+  the source sandbox's token.
+- **Clone/fork window.** Between a clone or fork starting and its `/init`
+  setting the new token, the child still accepts the source sandbox's token.
+  Only callers that already hold the source token can use this window.
+- **Plaintext token on the node.** Cubelet keeps the token in the sandbox's
+  `OriginalRequest` (in the local bolt store) so a sandbox restart can set the
+  same token again. This only applies to sandboxes configured with a restart
+  policy. A caller with root on the node can read it — but root can already
+  enter the sandbox directly.
+- **Leftover Redis keys.** The token key has no TTL. A failed delete is logged
+  as a warning and does not fail the destroy, so the key can linger. It belongs
+  to a sandbox that no longer exists, so its token cannot be used.
+- **Guest-side envd restart.** A process that restarts envd in place (rather
+  than through Cubelet's restart policy) leaves it without a token until the
+  next `/init`. The metadata service still prevents anyone from setting a
+  different token. Detecting and replaying the token in this case is planned
+  for a later release.
+- **Third-party envd clients.** Clients that bypass the SDK and call a
+  protected envd without `X-Access-Token` receive `401`. Update them to read
+  `envdAccessToken` and send the header. `GET /health` remains open.
+- **Upstream Go envd.** E2B's official envd image also writes the sandbox
+  marker, so it is supported. Removing `-isnotfc` additionally enables its
+  memory-limit handling, CPU management, OOM watcher and `PinMMDSRoute`
+  iptables rule. Those were designed for Firecracker VMs and should be
+  regression-tested on the "container inside a VM" deployment before rolling
+  out such templates.
