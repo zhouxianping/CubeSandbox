@@ -66,6 +66,9 @@ __pycache__
 !/tests/e2e/sdk_compat/
 !/tests/e2e/sdk_compat/**
 /tests/e2e/sdk_compat/.pytest_cache/
+!/tests/e2e/cubeops/
+!/tests/e2e/cubeops/**
+/tests/e2e/cubeops/__pycache__/
 !/tests/e2e/resource_metrics/
 !/tests/e2e/resource_metrics/**
 !/tests/e2e/network_metrics/
