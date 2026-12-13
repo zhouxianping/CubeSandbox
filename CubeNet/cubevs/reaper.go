@@ -270,7 +270,6 @@ func doReap() {
 
 	for range ticker.C {
 		reapSessions()
-		reapDNSState()
 	}
 }
 

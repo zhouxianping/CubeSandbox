@@ -150,34 +150,6 @@ func TestTAPMetadataLifecycleContinuesWithoutMetricsMap(t *testing.T) {
 	}
 }
 
-func TestDeleteTAPDevicePolicyMapsDropsDNSTrackRateLimit(t *testing.T) {
-	const ifindex = uint32(77)
-	pinPolicyMaps(t, ifindex)
-	pinTAPMetadataMapsWithoutMetrics(t)
-	if err := setDNSTrackRateLimit(ifindex); err != nil {
-		t.Fatalf("install rate limit: %v", err)
-	}
-
-	if err := DeleteTAPDevicePolicyMaps(ifindex); err != nil {
-		t.Fatalf("DeleteTAPDevicePolicyMaps: %v", err)
-	}
-	m, err := loadPinnedMap(MapNameDNSTrackRL)
-	if err != nil {
-		t.Fatalf("load %s: %v", MapNameDNSTrackRL, err)
-	}
-	defer m.Close()
-	var state dnsTrackRLState
-	key := ifindex
-	err = m.Lookup(&key, &state)
-	if !errors.Is(err, ebpf.ErrKeyNotExist) {
-		t.Fatalf("rate-limit entry after destroy: %v, want ErrKeyNotExist", err)
-	}
-
-	if err := DeleteTAPDevicePolicyMaps(ifindex); err != nil {
-		t.Fatalf("second DeleteTAPDevicePolicyMaps: %v", err)
-	}
-}
-
 func TestDeleteTAPDeviceMetadataMetricsLifecycle(t *testing.T) {
 	t.Run("removes metrics for matching owner", func(t *testing.T) {
 		mountBpffs(t)
@@ -351,10 +323,12 @@ func (m *fakeMvmMetadataMap) Update(key, value any, _ ebpf.MapUpdateFlags) error
 func TestBumpMvmVersionIncrementsAndPreservesFields(t *testing.T) {
 	const ifindex = uint32(42)
 	orig := mvmMetadata{
-		Version:        5,
-		IP:             0x0a000002,
-		DNSPolicyFlags: 3,
+		Version:     5,
+		IP:          0x0a000002,
+		PolicyFlags: policyFlagL7SteerEnabled,
+		L7PortCount: 1,
 	}
+	orig.L7Ports[0] = l7PortEntry{Port: htonsPort(443), Scheme: L7SchemeHTTPS}
 	orig.UUID[0] = 'a'
 	orig.Reserved[0] = 0x7f
 	m := &fakeMvmMetadataMap{entries: map[uint32]mvmMetadata{ifindex: orig}}
@@ -366,9 +340,10 @@ func TestBumpMvmVersionIncrementsAndPreservesFields(t *testing.T) {
 	if got.Version != 6 {
 		t.Fatalf("version = %d, want 6 (map RMW +1, immune to a reset counter)", got.Version)
 	}
-	if got.IP != orig.IP || got.DNSPolicyFlags != orig.DNSPolicyFlags ||
+	if got.IP != orig.IP || got.PolicyFlags != orig.PolicyFlags ||
+		got.L7PortCount != orig.L7PortCount || got.L7Ports != orig.L7Ports ||
 		got.UUID != orig.UUID || got.Reserved != orig.Reserved {
-		t.Fatal("bump must preserve IP/UUID/DNSPolicyFlags/Reserved")
+		t.Fatal("bump must preserve IP/UUID/PolicyFlags/L7Ports/Reserved")
 	}
 }
 

@@ -67,8 +67,9 @@
 -- worker reaches "ready" before serving traffic. Dev/standalone
 -- deployments use "skipped" + admin API for policy installation.
 
-local policy = require "policy"
-local port_scheme = require "port_scheme"
+local policy            = require "policy"
+local port_scheme       = require "port_scheme"
+local upstream_resolver = require "upstream_resolver"
 
 local _M = {}
 
@@ -351,8 +352,57 @@ local function deny(reason, decision)
     return ngx.exit(403)
 end
 
-local function allow(decision)
+local function allow(decision, p)
     decision.allow = true
+
+    -- Enforce G4 (Host == SNI on HTTPS; Host present on HTTP) on EVERY allowed
+    -- request before resolving upstream, not only on credential-inject rules.
+    -- Under port-steered egress (no eBPF DNS allowlist), a sandbox must never
+    -- smuggle Host=B inside a TLS connection negotiated with SNI=A.
+    local target_host
+    if decision.scheme == "https" then
+        if decision.sni and decision.sni ~= "" then
+            if not decision.host or decision.host == "" or
+               string.lower(decision.sni) ~= string.lower(decision.host) then
+                decision.security_event = true
+                return deny("host_sni_mismatch", decision)
+            end
+            target_host = decision.sni
+        elseif decision.host and upstream_resolver._is_ip_literal(decision.host) and
+               decision.host == decision.dst_ip then
+            -- Explicit IP-literal HTTPS without SNI (e.g. https://1.2.3.4).
+            target_host = decision.host
+        else
+            decision.security_event = true
+            return deny("missing_sni_or_host", decision)
+        end
+    else  -- http
+        if not decision.host or decision.host == "" then
+            decision.security_event = true
+            return deny("missing_host", decision)
+        end
+        target_host = decision.host
+    end
+
+    -- Resolve the authorized domain via CubeEgress's own trusted DNS and
+    -- validate (ip, dst_port, tcp) against the synced global egress policy.
+    local resolved_ip, rerr, rstatus = upstream_resolver.resolve_and_check(
+        target_host, decision.dst_ip, decision.dst_port)
+    if not resolved_ip then
+        if rstatus == 403 then
+            decision.security_event = true
+            return deny(rerr or "upstream_ip_denied", decision)
+        end
+        decision.allow  = false
+        decision.reason = rerr or "upstream_dns_failed"
+        ngx.ctx.cube_decision = decision
+        ngx.log(ngx.WARN, "[access] upstream resolve failed sandbox=", tostring(decision.sandbox_ip),
+                          " host=", tostring(target_host), " reason=", tostring(rerr))
+        return ngx.exit(502)
+    end
+    ngx.var.cube_upstream_ip = resolved_ip
+    decision.upstream_ip = resolved_ip
+
     -- If the matched rule wants credential injection, run G1/G4
     -- gates and then apply each inject directive. Failed gates drop
     -- ALL injects but the request still proceeds ("any G
@@ -499,7 +549,7 @@ function _M.decide()
             decision.audit_level = (r.action and r.action.audit) or "metadata"
             decision.inject      = r.action and r.action.inject  -- consumed in Pγ
             if r.action and r.action.allow == true then
-                return allow(decision)
+                return allow(decision, p)
             else
                 return deny("rule_deny", decision)
             end
@@ -511,7 +561,79 @@ function _M.decide()
     return deny("no_rule_match", decision)
 end
 
--- Exposed for unit-testing the matcher in isolation.
-_M._rule_matches = rule_matches
+-- Pure TLS-handshake SNI precheck evaluated against a loaded policy table.
+-- Runs in ssl_certificate_by_lua BEFORE cert_signer.serve() so unallowed SNIs
+-- are rejected at ClientHello without signing leaf certs or polluting cert_cache.
+local function precheck_sni_with_policy(p, sni, dst_ip, dst_port)
+    if type(p) ~= "table" or type(p.rules) ~= "table" then
+        return false, "no_policy_for_sandbox"
+    end
+    local identity = (type(sni) == "string" and sni ~= "") and sni or nil
+    if not identity then
+        -- Allow no-SNI TLS handshake only if an explicit IP-literal rule matches dst_ip.
+        if type(dst_ip) ~= "string" or dst_ip == "" then
+            return false, "missing_sni"
+        end
+        identity = dst_ip
+    end
+    for _, r in ipairs(p.rules) do
+        local m = r.match
+        if type(m) == "table" and type(r.action) == "table" then
+            local is_allow = (r.action.allow == true)
+            local port_ok
+            if is_allow then
+                port_ok = port_scheme.matches(m.port, m.scheme, dst_port, "https")
+            else
+                port_ok = port_scheme.matches_deny(m.port, m.scheme, dst_port, "https")
+            end
+            if port_ok then
+                -- For HTTPS, Host == SNI is mandatory, so both m.sni and m.host
+                -- constrain the handshake identity.
+                local id_ok = true
+                if m.sni ~= nil and not domain_match(m.sni, identity) then
+                    id_ok = false
+                end
+                if id_ok and m.host ~= nil and not domain_match(m.host, identity) then
+                    id_ok = false
+                end
+                if id_ok then
+                    if is_allow then
+                        return true, r.id
+                    elseif m.method == nil and m.path == nil then
+                        -- Unconditional deny for this identity/port: reject at handshake.
+                        return false, "rule_deny"
+                    end
+                    -- Path/method-scoped deny cannot be decided before HTTP parsing;
+                    -- keep scanning in case a later allow rule admits other paths.
+                end
+            end
+        end
+    end
+    return false, "no_rule_match"
+end
+
+-- Public: called from ssl_certificate_by_lua_block BEFORE cert_signer.serve().
+function _M.precheck_sni(sandbox_ip, sni, dst_ip, dst_port)
+    local meta = ngx.shared.meta_store
+    local bootstrap_status = (meta and meta:get("bootstrap_status")) or "unknown"
+    if bootstrap_status ~= "ready" and bootstrap_status ~= "skipped" then
+        return false, "bootstrap_not_ready:" .. bootstrap_status
+    end
+    if not sandbox_ip or sandbox_ip == "" then
+        return false, "no_remote_addr"
+    end
+    local p, perr = policy.get(sandbox_ip)
+    if perr then
+        return false, "policy_lookup_error"
+    end
+    if not p then
+        return false, "no_policy_for_sandbox"
+    end
+    return precheck_sni_with_policy(p, sni, dst_ip, dst_port)
+end
+
+-- Exposed for unit-testing in isolation.
+_M._rule_matches             = rule_matches
+_M._precheck_sni_with_policy = precheck_sni_with_policy
 
 return _M

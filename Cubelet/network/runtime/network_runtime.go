@@ -8,6 +8,8 @@ import (
 	"context"
 	"errors"
 	"os"
+
+	"github.com/tencentcloud/CubeSandbox/Cubelet/network/runtime/cubeegress"
 )
 
 // ErrEnsureNetworkCommitted marks an EnsureNetwork error raised after the
@@ -53,4 +55,9 @@ type NetworkRuntime interface {
 	// would carry — guaranteeing the per-sandbox push and the bulk
 	// dump never disagree about how a rule is encoded.
 	DumpEgressPolicies(ctx context.Context) (map[string]map[string]any, error)
+
+	// DumpGlobalEgressPolicy returns the node's last synced global egress
+	// policy ({allow_out, deny_out}) for GET /v1/policies/dump so CubeEgress
+	// bootstrap restores global policy alongside per-sandbox policies.
+	DumpGlobalEgressPolicy(ctx context.Context) (*cubeegress.GlobalEgressInput, error)
 }

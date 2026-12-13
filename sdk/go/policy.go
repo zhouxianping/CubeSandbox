@@ -41,10 +41,11 @@ type Match struct {
 // https (case-insensitive). Client-side validation catches typos before the
 // network round-trip; the server rejects the same shapes.
 func (m Match) validate() error {
+	var scheme string
 	if m.Scheme != "" {
-		scheme := strings.ToLower(strings.TrimSpace(m.Scheme))
-		if scheme != "http" && scheme != "https" {
-			return fmt.Errorf("match.scheme must be 'http' or 'https', got %q", m.Scheme)
+		scheme = strings.ToLower(strings.TrimSpace(m.Scheme))
+		if scheme != "http" && scheme != "https" && scheme != "tls" {
+			return fmt.Errorf("match.scheme must be 'http', 'https', or 'tls', got %q", m.Scheme)
 		}
 	}
 	if m.Port != 0 {
@@ -53,6 +54,20 @@ func (m Match) validate() error {
 		}
 		if m.Scheme == "" {
 			return fmt.Errorf("match.port requires match.scheme to be set")
+		}
+	}
+	if scheme == "tls" {
+		if m.Port == 0 {
+			return fmt.Errorf("match.scheme 'tls' requires match.port to be set")
+		}
+		if strings.TrimSpace(m.Host) != "" {
+			return fmt.Errorf("match.scheme 'tls' does not support match.host (use sni)")
+		}
+		if len(m.Method) > 0 {
+			return fmt.Errorf("match.scheme 'tls' does not support match.method")
+		}
+		if strings.TrimSpace(m.Path) != "" {
+			return fmt.Errorf("match.scheme 'tls' does not support match.path")
 		}
 	}
 	return nil
@@ -143,6 +158,9 @@ func buildNetworkPayload(opts NetworkOptions, internetAccessDisabled bool) (map[
 			if err := rule.Match.validate(); err != nil {
 				return nil, fmt.Errorf("network.rules[%d] %q: %w", i, rule.Name, err)
 			}
+			if strings.EqualFold(strings.TrimSpace(rule.Match.Scheme), "tls") && len(rule.Action.Inject) > 0 {
+				return nil, fmt.Errorf("network.rules[%d] %q: scheme 'tls' does not support action.inject", i, rule.Name)
+			}
 			for j, inj := range rule.Action.Inject {
 				if err := inj.validate(); err != nil {
 					return nil, fmt.Errorf("network.rules[%d] %q: inject[%d]: %w", i, rule.Name, j, err)
@@ -205,31 +223,15 @@ func isPortScopedTarget(target string) bool {
 	return strings.Contains(target, ":") && !isIPv6
 }
 
-// parsePortScopedTarget parses "<host>:<port>:tcp|udp" or "<host>:icmp" and
-// returns the host. Mirrors the server: a port requires tcp or udp, icmp takes
-// no port, and the host is a single IPv4 address (optionally "<ip>/32") or a
-// domain, not a CIDR.
+// parsePortScopedTarget parses "<ip>:<port>:tcp|udp", "<ip>:icmp", or
+// "<domain>:<port>:http|https|tls" and returns the host.
 func parsePortScopedTarget(target string) (string, error) {
 	bad := func(reason string) error {
 		return badRequestError(fmt.Sprintf("invalid allow_out target '%s': %s", target, reason))
 	}
-	const wantSyntax = "want <host>:<port>:tcp, <host>:<port>:udp or <host>:icmp"
+	const wantSyntax = "want <ip>:<port>:tcp|udp, <ip>:icmp, or <domain>:<port>:http|https|tls"
 	parts := strings.Split(target, ":")
-	switch len(parts) {
-	case 2:
-		if !strings.EqualFold(parts[1], "icmp") {
-			return "", bad(wantSyntax)
-		}
-	case 3:
-		switch proto := strings.ToLower(parts[2]); {
-		case proto == "icmp":
-			return "", bad("icmp takes no port, use <host>:icmp")
-		case proto != "tcp" && proto != "udp":
-			return "", bad("protocol must be tcp or udp")
-		case !isCanonicalPort(parts[1]):
-			return "", bad("port must be a decimal number in 1-65535")
-		}
-	default:
+	if len(parts) != 2 && len(parts) != 3 {
 		return "", bad(wantSyntax)
 	}
 
@@ -241,6 +243,7 @@ func parsePortScopedTarget(target string) (string, error) {
 		}
 		host = addr
 	}
+	isIP := false
 	switch {
 	case host == "":
 		return "", bad("empty host")
@@ -248,11 +251,42 @@ func parsePortScopedTarget(target string) (string, error) {
 		if net.ParseIP(host).To4() == nil {
 			return "", badRequestError("unsupported allow_out IP target: " + target)
 		}
-		return host, nil
+		isIP = true
 	case isDottedDecimalLike(host):
 		return "", badRequestError("unsupported allow_out IP target: " + target)
 	case !isDomainAllowOutTarget(host):
 		return "", badRequestError("invalid allow_out domain target: " + target)
+	}
+
+	if isIP {
+		switch len(parts) {
+		case 2:
+			if !strings.EqualFold(parts[1], "icmp") {
+				return "", bad("want <ip>:<port>:tcp, <ip>:<port>:udp or <ip>:icmp")
+			}
+			return host, nil
+		case 3:
+			switch proto := strings.ToLower(parts[2]); {
+			case proto == "icmp":
+				return "", bad("icmp takes no port, use <ip>:icmp")
+			case proto != "tcp" && proto != "udp":
+				return "", bad("IP port-scoped protocol must be tcp or udp")
+			case !isCanonicalPort(parts[1]):
+				return "", bad("port must be a decimal number in 1-65535")
+			}
+			return host, nil
+		}
+	}
+
+	if len(parts) != 3 {
+		return "", bad("domain port-scoped targets must be <domain>:<port>:http|https|tls")
+	}
+	proto := strings.ToLower(parts[2])
+	if proto != "http" && proto != "https" && proto != "tls" {
+		return "", bad("domain port-scoped protocol must be http, https or tls")
+	}
+	if !isCanonicalPort(parts[1]) {
+		return "", bad("port must be a decimal number in 1-65535")
 	}
 	return host, nil
 }

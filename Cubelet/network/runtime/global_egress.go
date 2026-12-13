@@ -17,6 +17,7 @@ import (
 
 	"github.com/fsnotify/fsnotify"
 	"github.com/tencentcloud/CubeSandbox/CubeNet/cubevs"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/network/runtime/cubeegress"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/network/runtime/systemnet"
 	cubeletconfig "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/config"
 	CubeLog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
@@ -258,44 +259,69 @@ func (s *NetworkController) SyncGlobalEgressPolicy(cfg *cubeletconfig.Config) er
 		return recordErr(err)
 	}
 
-	// Skip redundant BPF map writes on periodic ticks when nothing changed and
-	// the last sync succeeded. If the last sync failed, always re-sync so
-	// A -> B (fail) -> A rollback clears LastError and confirms live maps.
-	if !s.globalEgressLastFailed && s.globalEgressLastSynced &&
+	egressConfigured := s.cubeEgressAdapter != nil && s.cubeEgressAdapter.Configured()
+
+	// Skip redundant writes on periodic ticks when nothing changed and both
+	// CubeVS and (if configured) CubeEgress are already synced. If the last
+	// CubeVS sync failed, always re-sync so A -> B (fail) -> A rollback clears
+	// LastError and confirms live maps.
+	cubeVSUpToDate := !s.globalEgressLastFailed && s.globalEgressLastSynced &&
 		s.globalEgressLastRevision == pf.Revision &&
-		equalGlobalEgressOpts(s.globalEgressLastOpts, opts) {
+		equalGlobalEgressOpts(s.globalEgressLastOpts, opts)
+	if cubeVSUpToDate && (!egressConfigured || s.globalEgressEgressSynced) {
 		if common != nil {
 			s.setOperatorAllowOut(common.OperatorAllowOut)
 		}
 		return nil
 	}
 
-	if err := s.cubevsAdapter.SyncGlobalEgressPolicy(opts); err != nil {
-		CubeLog.WithContext(context.Background()).Errorf(
-			"network runtime sync global egress policy failed: rev=%d enabled=%v deny_count=%d allow_count=%d err=%v",
-			pf.Revision, pf.Spec.Enabled, len(opts.DenyOut), len(opts.AllowOut), err,
+	if !cubeVSUpToDate {
+		if err := s.cubevsAdapter.SyncGlobalEgressPolicy(opts); err != nil {
+			CubeLog.WithContext(context.Background()).Errorf(
+				"network runtime sync global egress policy failed: rev=%d enabled=%v deny_count=%d allow_count=%d err=%v",
+				pf.Revision, pf.Spec.Enabled, len(opts.DenyOut), len(opts.AllowOut), err,
+			)
+			return recordErr(err)
+		}
+
+		if common != nil {
+			s.setOperatorAllowOut(common.OperatorAllowOut)
+		}
+
+		s.globalEgressLastSynced = true
+		s.globalEgressEgressSynced = false
+		s.globalEgressLastFailed = false
+		s.globalEgressLastRevision = pf.Revision
+		s.globalEgressLastOpts = opts
+
+		cubeletconfig.SetGlobalEgressAppliedStatus(cubeletconfig.GlobalEgressAppliedStatus{
+			AppliedRevision: pf.Revision,
+			DenyCount:       len(opts.DenyOut),
+			AllowCount:      len(opts.AllowOut),
+		})
+		CubeLog.WithContext(context.Background()).Infof(
+			"network runtime synced global egress policy: rev=%d enabled=%v deny_count=%d allow_count=%d",
+			pf.Revision, pf.Spec.Enabled, len(opts.DenyOut), len(opts.AllowOut),
 		)
-		return recordErr(err)
 	}
 
-	if common != nil {
-		s.setOperatorAllowOut(common.OperatorAllowOut)
+	if egressConfigured && !s.globalEgressEgressSynced {
+		in := cubeegress.GlobalEgressInput{
+			AllowOut: append([]string(nil), opts.AllowOut...),
+			DenyOut:  append([]string(nil), opts.DenyOut...),
+		}
+		if err := s.cubeEgressAdapter.PutGlobalEgress(context.Background(), in); err != nil {
+			// Do not block CubeVS enforcement or Cubelet startup if CubeEgress
+			// has not come up yet; CubeEgress pulls the same policy from
+			// /v1/policies/dump on bootstrap and our periodic watcher retries.
+			CubeLog.WithContext(context.Background()).Warnf(
+				"network runtime sync global egress policy to CubeEgress failed (will retry): rev=%d err=%v",
+				pf.Revision, err,
+			)
+		} else {
+			s.globalEgressEgressSynced = true
+		}
 	}
-
-	s.globalEgressLastSynced = true
-	s.globalEgressLastFailed = false
-	s.globalEgressLastRevision = pf.Revision
-	s.globalEgressLastOpts = opts
-
-	cubeletconfig.SetGlobalEgressAppliedStatus(cubeletconfig.GlobalEgressAppliedStatus{
-		AppliedRevision: pf.Revision,
-		DenyCount:       len(opts.DenyOut),
-		AllowCount:      len(opts.AllowOut),
-	})
-	CubeLog.WithContext(context.Background()).Infof(
-		"network runtime synced global egress policy: rev=%d enabled=%v deny_count=%d allow_count=%d",
-		pf.Revision, pf.Spec.Enabled, len(opts.DenyOut), len(opts.AllowOut),
-	)
 	return nil
 }
 

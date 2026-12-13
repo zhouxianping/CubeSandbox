@@ -57,6 +57,7 @@ func TestValidateEgressRuleMatch(t *testing.T) {
 		{"scheme case variant", &types.EgressRuleMatch{Scheme: strPtr("HTTPS")}},
 		{"scheme with spaces", &types.EgressRuleMatch{Scheme: strPtr(" http ")}},
 		{"port with scheme", &types.EgressRuleMatch{Port: intPtr(8443), Scheme: strPtr("https")}},
+		{"tls with port and sni", &types.EgressRuleMatch{Port: intPtr(9443), Scheme: strPtr("tls"), SNI: strPtr("grpc.example.com")}},
 		{"port boundary low", &types.EgressRuleMatch{Port: intPtr(1), Scheme: strPtr("http")}},
 		{"port boundary high", &types.EgressRuleMatch{Port: intPtr(65535), Scheme: strPtr("https")}},
 	}
@@ -75,7 +76,11 @@ func TestValidateEgressRuleMatch(t *testing.T) {
 		{"port zero", &types.EgressRuleMatch{Port: intPtr(0), Scheme: strPtr("http")}, "[1, 65535]"},
 		{"port negative", &types.EgressRuleMatch{Port: intPtr(-1), Scheme: strPtr("http")}, "[1, 65535]"},
 		{"port too large", &types.EgressRuleMatch{Port: intPtr(65536), Scheme: strPtr("http")}, "[1, 65535]"},
-		{"scheme not http", &types.EgressRuleMatch{Scheme: strPtr("ftp")}, "must be 'http' or 'https'"},
+		{"scheme not http/https/tls", &types.EgressRuleMatch{Scheme: strPtr("ftp")}, "must be 'http', 'https', or 'tls'"},
+		{"tls without port", &types.EgressRuleMatch{Scheme: strPtr("tls"), SNI: strPtr("grpc.example.com")}, "requires match.port"},
+		{"tls with host", &types.EgressRuleMatch{Scheme: strPtr("tls"), Port: intPtr(9443), Host: strPtr("grpc.example.com")}, "match.host"},
+		{"tls with method", &types.EgressRuleMatch{Scheme: strPtr("tls"), Port: intPtr(9443), Method: []string{"GET"}}, "match.method"},
+		{"tls with path", &types.EgressRuleMatch{Scheme: strPtr("tls"), Port: intPtr(9443), Path: strPtr("/v1")}, "match.path"},
 	}
 	for _, tt := range invalid {
 		t.Run(tt.name, func(t *testing.T) {
@@ -84,6 +89,52 @@ func TestValidateEgressRuleMatch(t *testing.T) {
 			assert.Contains(t, err.Error(), tt.wantErr)
 		})
 	}
+
+	// ValidateCubeNetworkConfig checks tls inject prohibition, Option A overlap,
+	// per-sandbox single-scheme-per-port uniqueness, and domain port-scoped syntax.
+	t.Run("tls with inject rejected", func(t *testing.T) {
+		err := validateCubeNetworkConfig(&types.CubeNetworkConfig{
+			Rules: []*types.EgressRule{{
+				Name:  "tls-inject",
+				Match: &types.EgressRuleMatch{Scheme: strPtr("tls"), Port: intPtr(9443), SNI: strPtr("grpc.example.com")},
+				Action: &types.EgressRuleAction{
+					Allow:  true,
+					Inject: []*types.EgressRuleInject{{Header: "Authorization", Secret: "sek"}},
+				},
+			}},
+		})
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "action.inject")
+	})
+	t.Run("option A overlap rejected", func(t *testing.T) {
+		err := validateCubeNetworkConfig(&types.CubeNetworkConfig{
+			AllowOut: []string{"*.example.com"},
+			Rules: []*types.EgressRule{{
+				Name:  "overlap",
+				Match: &types.EgressRuleMatch{Scheme: strPtr("https"), SNI: strPtr("api.example.com")},
+			}},
+		})
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "overlaps with network.rules[0]")
+	})
+	t.Run("conflicting scheme on same port rejected", func(t *testing.T) {
+		err := validateCubeNetworkConfig(&types.CubeNetworkConfig{
+			AllowOut: []string{"a.example.com:8443:https"},
+			Rules: []*types.EgressRule{{
+				Name:  "tls-conflict",
+				Match: &types.EgressRuleMatch{Scheme: strPtr("tls"), Port: intPtr(8443), SNI: strPtr("b.example.com")},
+			}},
+		})
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "conflicting L7 schemes on port 8443")
+	})
+	t.Run("domain tcp port-scoped rejected", func(t *testing.T) {
+		err := validateCubeNetworkConfig(&types.CubeNetworkConfig{
+			AllowOut: []string{"imap.qq.com:993:tcp"},
+		})
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "http, https or tls")
+	})
 }
 
 func TestValidateMaskRequestHost(t *testing.T) {

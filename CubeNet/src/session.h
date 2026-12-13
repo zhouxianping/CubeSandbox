@@ -166,6 +166,7 @@ enum flow_verdict {
 	FLOW_SNAT,
 	FLOW_HTTP,
 	FLOW_HTTPS,
+	FLOW_TLS,
 };
 
 /**
@@ -237,21 +238,33 @@ static __always_inline bool global_egress_denied(__u32 daddr, __u16 dport,
  * /32 key and could never match them, so an already-authorized L7 flow fell
  * through to deny_out (e.g. 0.0.0.0/0) and was silently dropped.
  */
+static __always_inline __u8 l7_scheme_to_verdict(__u8 scheme)
+{
+	if (scheme == L7_SCHEME_HTTP)
+		return FLOW_HTTP;
+	if (scheme == L7_SCHEME_HTTPS)
+		return FLOW_HTTPS;
+	if (scheme == L7_SCHEME_TLS)
+		return FLOW_TLS;
+	/* Unknown scheme: fail closed rather than silently downgrading to SNAT. */
+	return FLOW_REJECT;
+}
+
 static __always_inline __u8 classify_egress_flow(__u32 ifindex, __u32 daddr,
 						 __u16 dport, __u8 protocol)
 {
 	struct lpm_key_v3 key = {};
 	struct net_policy_value_v3 *value;
 	void *inner_map;
-	__u64 now = bpf_ktime_get_ns();
 
 	/* internal traffic destined for the MVM gateway is always allowed */
 	if (daddr == mvm_gateway_ip)
 		return FLOW_SNAT;
 
-	/* 1) Allow: the /56 lookup resolves an exact (ip, port, proto) rule or
-	 * falls back to an (ip, port)/48 L7 rule or a plain /32/subnet rule in
-	 * the same LPM trie.
+	/* 1) Static Allow: /56 lookup resolves exact (ip, port, proto) rules or
+	 * falls back to /32/subnet rules in allow_out_v3. Explicit IP allow_out
+	 * takes precedence over wildcard L7 port steering so direct-IP rules are
+	 * never unexpectedly MITM'd.
 	 */
 	inner_map = bpf_map_lookup_elem(&allow_out_v3, &ifindex);
 	if (inner_map) {
@@ -260,37 +273,39 @@ static __always_inline __u8 classify_egress_flow(__u32 ifindex, __u32 daddr,
 		key.port = dport;
 		key.proto = protocol;
 		value = bpf_map_lookup_elem(inner_map, &key);
-		if (value && (value->expires_at_ns == 0 ||
-			      value->expires_at_ns > now)) {
-			/* key_prefixlen == 56: an exact (ip, port, proto) L7 row,
-			 * hit only by the protocol it names. Shorter: a legacy
-			 * (ip, port)/48 L7 row, whose L7 intercept is TCP-only.
-			 */
+		if (value) {
 			if ((value->flags & NET_POLICY_FLAG_L7_REQUIRED) &&
 			    (value->key_prefixlen == 56 ||
-			     protocol == IPPROTO_TCP)) {
-				if (value->scheme == L7_SCHEME_HTTP)
-					return FLOW_HTTP;
-				if (value->scheme == L7_SCHEME_HTTPS)
-					return FLOW_HTTPS;
-				/* L7 required but scheme unknown: fail closed rather
-				 * than silently downgrading to plain SNAT, which would
-				 * bypass the TPROXY intercept the rule asked for. A
-				 * well-formed entry always carries a scheme (userspace
-				 * populate and DNS-learn both set it), so reaching this
-				 * branch means a corrupt or half-written map value.
-				 */
-				return FLOW_REJECT;
-			}
+			     protocol == IPPROTO_TCP))
+				return l7_scheme_to_verdict(value->scheme);
 			return FLOW_SNAT;
 		}
 	}
 
-	/* 2) Deny: /32 (or wider) lookup in deny_out. deny_out inner maps are
+	/* 2) Static per-sandbox L7 port steering (TCP only): steer traffic on
+	 * configured L7 ports directly to CubeEgress without DNS IP learning.
+	 * Evaluated before deny_out so deny-all (0.0.0.0/0) sandboxes still
+	 * route L7 ports to CubeEgress, where Host/SNI + upstream DNS + local
+	 * deny_cidrs are enforced fail-closed.
+	 */
+	if (protocol == IPPROTO_TCP) {
+		struct mvm_meta *meta = bpf_map_lookup_elem(&ifindex_to_mvmmeta, &ifindex);
+
+		if (meta && (meta->policy_flags & POLICY_FLAG_L7_STEER_ENABLED)) {
+			__u8 count = meta->l7_port_count;
+			int i;
+
+#pragma unroll
+			for (i = 0; i < MAX_L7_STEER_PORTS; i++) {
+				if (i < count && meta->l7_ports[i].port == dport)
+					return l7_scheme_to_verdict(meta->l7_ports[i].scheme);
+			}
+		}
+	}
+
+	/* 3) Deny: /32 (or wider) lookup in deny_out. deny_out inner maps are
 	 * keyed by the 8-byte struct lpm_key (see map.h), so use a dedicated key
-	 * rather than reusing the 12-byte lpm_key_v3 above — passing a v3 key to
-	 * an 8-byte-key map only works because the kernel reads map->key_size
-	 * bytes, which is an accident of struct layout, not a contract.
+	 * rather than reusing the 12-byte lpm_key_v3 above.
 	 */
 	inner_map = bpf_map_lookup_elem(&deny_out, &ifindex);
 	if (inner_map) {
@@ -299,7 +314,7 @@ static __always_inline __u8 classify_egress_flow(__u32 ifindex, __u32 daddr,
 			return FLOW_REJECT;
 	}
 
-	/* 3) Default: allow via SNAT */
+	/* 4) Default: allow via SNAT */
 	return FLOW_SNAT;
 }
 
@@ -316,11 +331,7 @@ static __always_inline __u8 session_verdict(const struct nat_session *sess)
 {
 	if (sess->packet_class != L7PROXY_PACKET)
 		return FLOW_SNAT;
-	if (sess->l7_scheme == L7_SCHEME_HTTP)
-		return FLOW_HTTP;
-	if (sess->l7_scheme == L7_SCHEME_HTTPS)
-		return FLOW_HTTPS;
-	return FLOW_REJECT;
+	return l7_scheme_to_verdict(sess->l7_scheme);
 }
 
 /**

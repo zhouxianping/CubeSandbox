@@ -2254,10 +2254,15 @@ components:
         Multi-field semantics: AND across fields, OR within `method`.
         Comparisons on sni/host/scheme are case-insensitive.
 
-        `port` + `scheme` together pin the (host, port) tuple CubeEgress intercepts.
-        Both nil keeps the legacy default {80/http, 443/https}. When `port` is set,
-        `scheme` MUST also be set — same-`(host, port)` rules across the policy
-        must agree on `scheme` (the server rejects the whole policy on mismatch).
+        `port` + `scheme` together pin the (port, scheme) tuple CubeEgress intercepts
+        via static per-sandbox eBPF port steering (up to 8 distinct steered ports per
+        sandbox). Both nil keeps the default {80/http, 443/https}. When `port` is set,
+        `scheme` MUST also be set — all rules and `allow_out` domain targets sharing
+        a port on the same sandbox MUST agree on `scheme` (`http`, `https`, or `tls`).
+
+        `scheme: "tls"` enables SNI-only TLS passthrough (no TLS termination):
+        `port` MUST be set, and `host`, `method`, `path`, and `action.inject` are
+        forbidden.
       properties:
         host:
           type:
@@ -2282,6 +2287,11 @@ components:
           type:
           - string
           - 'null'
+          enum:
+          - http
+          - https
+          - tls
+          - null
         sni:
           type:
           - string

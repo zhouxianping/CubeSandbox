@@ -14,8 +14,9 @@ func TestNeedsDNSResolutionPortScopedTargets(t *testing.T) {
 		allowOut []string
 		want     bool
 	}{
-		{[]string{"imap.example.com:993:tcp"}, true},
-		{[]string{"*.example.com:icmp"}, true},
+		{[]string{"api.example.com:8443:https"}, true},
+		{[]string{"*.example.com:8080:http"}, true},
+		{[]string{"grpc.example.com:9443:tls"}, true},
 		{[]string{"203.0.113.10:993:tcp"}, false},
 		{[]string{"203.0.113.10:icmp"}, false},
 	}

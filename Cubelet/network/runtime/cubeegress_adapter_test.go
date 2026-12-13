@@ -14,15 +14,19 @@ import (
 )
 
 type fakeCubeEgressAdapter struct {
-	configured  bool
-	putErr      error
-	putErrs     []error
-	deleteErr   error
-	verifyErr   error
-	putCalls    int
-	deleteCalls int
-	verifyCalls int
-	recorder    *createOrderRecorder
+	configured        bool
+	putErr            error
+	putErrs           []error
+	putGlobalErr      error
+	putGlobalErrs     []error
+	deleteErr         error
+	verifyErr         error
+	putCalls          int
+	putGlobalCalls    int
+	lastGlobalPolicy  *cubeegress.GlobalEgressInput
+	deleteCalls       int
+	verifyCalls       int
+	recorder          *createOrderRecorder
 }
 
 func (f *fakeCubeEgressAdapter) Configured() bool {
@@ -56,6 +60,21 @@ func (f *fakeCubeEgressAdapter) VerifyPolicyAbsent(_ context.Context, _ string) 
 	}
 	f.verifyCalls++
 	return f.verifyErr
+}
+
+func (f *fakeCubeEgressAdapter) PutGlobalEgress(_ context.Context, in cubeegress.GlobalEgressInput) error {
+	f.putGlobalCalls++
+	cp := cubeegress.GlobalEgressInput{
+		AllowOut: append([]string(nil), in.AllowOut...),
+		DenyOut:  append([]string(nil), in.DenyOut...),
+	}
+	f.lastGlobalPolicy = &cp
+	if len(f.putGlobalErrs) > 0 {
+		err := f.putGlobalErrs[0]
+		f.putGlobalErrs = f.putGlobalErrs[1:]
+		return err
+	}
+	return f.putGlobalErr
 }
 
 func TestPushEgressForStateRetriesTransientFailures(t *testing.T) {
@@ -235,5 +254,88 @@ func TestDeleteEgressForStateDeletesAndVerifies(t *testing.T) {
 	}
 	if adapter.deleteCalls != 1 || adapter.verifyCalls != 1 {
 		t.Fatalf("deleteCalls=%d verifyCalls=%d, want 1/1", adapter.deleteCalls, adapter.verifyCalls)
+	}
+}
+
+func TestToEgressInputSynthesizesAllowOutDomainsWithoutPerSandboxDenyCIDRs(t *testing.T) {
+	cfg := &CubeNetworkConfig{
+		AllowOut: []string{
+			"1.2.3.4",
+			"example.com",
+			"api.example.com:8080:http",
+			"grpc.example.com:9443:tls",
+		},
+		DenyOut: []string{"0.0.0.0/0", "198.51.100.0/24", "203.0.113.7"},
+	}
+	in := toEgressInput(cfg)
+	if in == nil {
+		t.Fatal("toEgressInput returned nil for allow_out domain config")
+	}
+	// example.com -> 2 rules (80/http, 443/https), api:8080:http -> 1, grpc:9443:tls -> 1 => 4 rules.
+	if len(in.Rules) != 4 {
+		t.Fatalf("len(in.Rules)=%d, want 4: %+v", len(in.Rules), in.Rules)
+	}
+	body := cubeegress.BuildPolicyBody("sb-1", in)
+	if body == nil {
+		t.Fatal("BuildPolicyBody returned nil")
+	}
+	if _, hasDenyCIDRs := body["deny_cidrs"]; hasDenyCIDRs {
+		t.Fatalf("BuildPolicyBody must not emit per-sandbox deny_cidrs: %+v", body)
+	}
+}
+
+func TestClientPutGlobalEgressWireShape(t *testing.T) {
+	var gotPath, gotMethod string
+	var gotRaw []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		defer r.Body.Close()
+		var buf json.RawMessage
+		if err := json.NewDecoder(r.Body).Decode(&buf); err != nil {
+			t.Errorf("decode body: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		gotRaw = buf
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	client := cubeegress.New(srv.URL, time.Second)
+	if err := client.PutGlobalEgress(context.Background(), cubeegress.GlobalEgressInput{
+		AllowOut: nil,
+		DenyOut:  []string{"10.0.0.0/8"},
+	}); err != nil {
+		t.Fatalf("PutGlobalEgress error=%v", err)
+	}
+	if gotMethod != http.MethodPut || gotPath != "/admin/v1/global-egress" {
+		t.Fatalf("request = %s %s, want PUT /admin/v1/global-egress", gotMethod, gotPath)
+	}
+	// Empty slice must serialize as [], never null.
+	want := `{"allow_out":[],"deny_out":["10.0.0.0/8"]}`
+	if string(gotRaw) != want {
+		t.Fatalf("body = %s, want %s", string(gotRaw), want)
+	}
+}
+
+func TestPushAndSyncEgressFailClosedWithoutCubeEgress(t *testing.T) {
+	controller := &NetworkController{cubeEgressAdapter: nil}
+	state := newEgressPolicyTestState()
+	if err := controller.pushEgressForState(context.Background(), state); err == nil {
+		t.Fatal("pushEgressForState succeeded without CubeEgress configured, want fail-closed error")
+	}
+	domainCfg := &CubeNetworkConfig{AllowOut: []string{"example.com"}}
+	if err := controller.syncEgressPolicy(context.Background(), state, domainCfg); err == nil {
+		t.Fatal("syncEgressPolicy succeeded without CubeEgress configured, want fail-closed error")
+	}
+	// IP-only policy without CubeEgress still succeeds.
+	ipOnlyState := &managedState{persistedState: persistedState{
+		SandboxID:         "sb-ip",
+		SandboxIP:         "10.0.0.9",
+		CubeNetworkConfig: &CubeNetworkConfig{AllowOut: []string{"1.2.3.4"}},
+	}}
+	if err := controller.pushEgressForState(context.Background(), ipOnlyState); err != nil {
+		t.Fatalf("IP-only pushEgressForState error=%v", err)
 	}
 }

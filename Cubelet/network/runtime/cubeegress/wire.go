@@ -42,6 +42,36 @@ type PolicyInput struct {
 	Rules []RuleInput
 }
 
+// GlobalEgressInput carries the node's effective global egress policy
+// (identical to the allow_out / deny_out sets synced to CubeVS) so CubeEgress
+// enforces the same global policy on resolved upstream IPs.
+type GlobalEgressInput struct {
+	AllowOut []string `json:"allow_out"`
+	DenyOut  []string `json:"deny_out"`
+}
+
+// RenderGlobalEgressPolicy marshals in into the JSON body expected by
+// CubeEgress's PUT /admin/v1/global-egress, always encoding empty slices as
+// JSON arrays ([]) rather than null.
+func RenderGlobalEgressPolicy(in GlobalEgressInput) ([]byte, error) {
+	allowOut := in.AllowOut
+	if allowOut == nil {
+		allowOut = []string{}
+	}
+	denyOut := in.DenyOut
+	if denyOut == nil {
+		denyOut = []string{}
+	}
+	out, err := json.Marshal(GlobalEgressInput{
+		AllowOut: allowOut,
+		DenyOut:  denyOut,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("encode global egress policy: %w", err)
+	}
+	return out, nil
+}
+
 // RuleInput mirrors runtime.EgressRule. Pointer fields stay pointers
 // so "absent" is distinct from "empty string" — important for match
 // fields, where missing means "any" and empty string means "must be

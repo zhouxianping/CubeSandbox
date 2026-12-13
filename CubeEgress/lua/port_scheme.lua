@@ -12,8 +12,8 @@ function _M.normalize_scheme(value)
         return nil, "scheme must be a string"
     end
     local scheme = string.lower(trim(value))
-    if scheme ~= "http" and scheme ~= "https" then
-        return nil, "scheme must be http or https"
+    if scheme ~= "http" and scheme ~= "https" and scheme ~= "tls" then
+        return nil, "scheme must be http, https, or tls"
     end
     return scheme
 end
@@ -31,7 +31,9 @@ end
 
 -- expand returns the effective destination tuples for a rule:
 --   nil/nil      -> 80/http + 443/https
---   nil/scheme   -> the scheme's conventional port
+--   nil/http     -> 80/http
+--   nil/https    -> 443/https
+--   nil/tls      -> invalid (tls has no single conventional port)
 --   port/scheme  -> the exact tuple
 --   port/nil     -> invalid
 function _M.expand(port_value, scheme_value)
@@ -45,6 +47,9 @@ function _M.expand(port_value, scheme_value)
     end
     if port ~= nil then
         return {{port = port, scheme = scheme}}
+    end
+    if scheme == "tls" then
+        return nil, "tls scheme requires explicit port"
     end
     if scheme == "http" then
         return {{port = 80, scheme = "http"}}

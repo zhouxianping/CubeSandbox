@@ -57,8 +57,16 @@ assert_true(bad_err and string.find(bad_err, "port requires scheme", 1, true) ~=
 -- unknown scheme is invalid.
 local bad_scheme, bs_err = port_scheme.expand(nil, "ftp")
 assert_false(bad_scheme, "scheme=ftp must be rejected")
-assert_true(bs_err and string.find(bs_err, "scheme must be http or https", 1, true) ~= nil,
+assert_true(bs_err and string.find(bs_err, "scheme must be http, https, or tls", 1, true) ~= nil,
     "unknown scheme error must mention allowed values")
+
+-- tls scheme requires explicit port.
+local tls_ok, tls_err = port_scheme.expand(993, "tls")
+assert_false(tls_err, "expand(993, 'tls') should succeed")
+assert_true(#tls_ok == 1 and tls_ok[1].port == 993 and tls_ok[1].scheme == "tls")
+local tls_no_port, tls_np_err = port_scheme.expand(nil, "tls")
+assert_false(tls_no_port, "expand(nil, 'tls') must be rejected")
+assert_true(tls_np_err and string.find(tls_np_err, "tls scheme requires explicit port", 1, true) ~= nil)
 
 -- out-of-range ports are invalid.
 local zero, z_err = port_scheme.expand(0, "http")

@@ -9,14 +9,17 @@ import (
 	"fmt"
 	"net"
 	"slices"
+	"sort"
 	"strings"
 
 	"github.com/tencentcloud/CubeSandbox/CubeNet/cubevs"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/network/runtime/cubeegress"
 )
 
+const maxL7SteerPortsPerSandbox = 8
+
 // cloneCubeNetworkConfig deep-copies the request policy before it is stored in
-// managedState. Callers may reuse or mutate their request object after
-// EnsureNetwork returns, so the runtime must own an immutable copy.
+// managedState.
 func cloneCubeNetworkConfig(in *CubeNetworkConfig) *CubeNetworkConfig {
 	if in == nil {
 		return nil
@@ -33,8 +36,6 @@ func cloneCubeNetworkConfig(in *CubeNetworkConfig) *CubeNetworkConfig {
 	return out
 }
 
-// cloneEgressRules deep-copies the nested L7 rule tree and drops nil rule or
-// injection entries so downstream renderers can iterate safely.
 func cloneEgressRules(in []*EgressRule) []*EgressRule {
 	if len(in) == 0 {
 		return nil
@@ -48,9 +49,6 @@ func cloneEgressRules(in []*EgressRule) []*EgressRule {
 		if r.Match != nil {
 			match := *r.Match
 			match.Method = append([]string(nil), r.Match.Method...)
-			// The pointer fields must be deep-copied too: a shallow struct copy
-			// would alias the caller's request, so a later mutation of the
-			// request would leak into the stored (supposedly immutable) copy.
 			match.SNI = cloneStringPtr(r.Match.SNI)
 			match.Host = cloneStringPtr(r.Match.Host)
 			match.Path = cloneStringPtr(r.Match.Path)
@@ -85,8 +83,6 @@ func cloneEgressRules(in []*EgressRule) []*EgressRule {
 	return out
 }
 
-// cloneStringPtr returns a copy of a *string, or nil. Mirrors the CubeMaster
-// helper of the same name (pkg/service/sandbox/types/types.go).
 func cloneStringPtr(value *string) *string {
 	if value == nil {
 		return nil
@@ -95,8 +91,6 @@ func cloneStringPtr(value *string) *string {
 	return &cloned
 }
 
-// cloneIntPtr returns a copy of a *int, or nil. Mirrors the CubeMaster helper
-// of the same name (pkg/service/sandbox/types/types.go).
 func cloneIntPtr(value *int) *int {
 	if value == nil {
 		return nil
@@ -105,9 +99,6 @@ func cloneIntPtr(value *int) *int {
 	return &cloned
 }
 
-// formatCubeNetworkConfig renders a compact log-only view of the policy. It
-// deliberately avoids dumping full L7 rule bodies, which may contain secrets in
-// header-injection rules.
 func formatCubeNetworkConfig(in *CubeNetworkConfig) string {
 	if in == nil {
 		return "allow_internet_access=default(true) allow_out=[] deny_out=[] rules=0"
@@ -119,21 +110,9 @@ func formatCubeNetworkConfig(in *CubeNetworkConfig) string {
 	return fmt.Sprintf("allow_internet_access=%s allow_out=%v deny_out=%v rules=%d", allowInternetAccess, in.AllowOut, in.DenyOut, len(in.Rules))
 }
 
-// cubeVSTapRegistration translates a CubeNetworkConfig into the cubevs MVM
-// options consumed by the eBPF datapath. cubevs enforces L3/L4
-// allow_internet_access / allow_out / deny_out, and it also receives network
-// targets extracted from L7 rules as L7 allow targets. The complete L7 rules
-// are still pushed to CubeEgress separately.
-// withDNSResolverAllowOut folds the sandbox's resolver CIDRs back into cfg.
-//
-// An update request carries only user-authored targets, but the create path
-// appended the resolver /32s so domain rules could be resolved at all. Without
-// this the first update of a domain-based policy would revoke DNS itself and
-// black-hole every domain rule it just installed.
-//
-// Same condition as the create path: only a policy that still names a domain
-// keeps the resolver exception, so an update that drops every domain also drops
-// the implicit DNS access.
+// withDNSResolverAllowOut folds the sandbox's resolver CIDRs back into cfg
+// whenever domain allow_out entries or L7 rules require DNS resolution inside
+// the sandbox before TCP connect.
 func withDNSResolverAllowOut(cfg *CubeNetworkConfig, resolverCIDRs []string) *CubeNetworkConfig {
 	if cfg == nil || len(resolverCIDRs) == 0 || !needsDNSResolution(cfg) {
 		return cfg
@@ -147,10 +126,7 @@ func withDNSResolverAllowOut(cfg *CubeNetworkConfig, resolverCIDRs []string) *Cu
 }
 
 // ResolverAllowOutTargets turns the sandbox's resolver CIDRs into the
-// allow_out entries that keep them reachable: UDP and TCP port 53 only, so
-// the DNS exception a domain policy needs does not open every port on the
-// resolver. Resolver CIDRs are recorded as single-address /32s; anything else
-// (never produced today) cannot carry a port and keeps the any-port entry.
+// allow_out entries that keep them reachable: UDP and TCP port 53 only.
 func ResolverAllowOutTargets(resolverCIDRs []string) []string {
 	out := make([]string, 0, 2*len(resolverCIDRs))
 	for _, cidr := range resolverCIDRs {
@@ -165,31 +141,289 @@ func ResolverAllowOutTargets(resolverCIDRs []string) []string {
 	return out
 }
 
-// needsDNSResolution reports whether any allow_out target or L7 rule host is a
-// domain. It asks the predicate that mirrors where cubevs actually installs a
-// target, so a bare IPv4 literal does not read as a domain -- a name-shape check
-// accepts "10.0.0.1" because digits are valid DNS label characters, and folding
-// the resolver in for an IP-only policy would grant access nobody asked for.
+func isCatchAllToken(raw string) bool {
+	return strings.TrimSuffix(strings.TrimSpace(raw), ".") == "*"
+}
+
+// needsDNSResolution reports whether any allow_out target or L7 rule requires
+// DNS resolution inside the sandbox (so resolver :53:udp/tcp must stay open).
 func needsDNSResolution(cfg *CubeNetworkConfig) bool {
+	if cfg == nil {
+		return false
+	}
 	if slices.ContainsFunc(cfg.AllowOut, cubevs.IsAllowOutDomainTarget) {
 		return true
 	}
-	catchAll, err := catchAllFromRules(cfg.Rules)
-	if err != nil || catchAll != nil {
-		// A catch-all rule learns every name, so the resolver must stay reachable.
-		// Malformed rules are rejected later; assume DNS is needed so a bad
-		// request cannot silently strip that access.
-		return true
+	for _, r := range cfg.Rules {
+		if r == nil || r.Match == nil {
+			continue
+		}
+		if matchIsCatchAll(r.Match) {
+			return true
+		}
 	}
 	targets, err := extractL7AllowOutTargetsFromRules(cfg.Rules)
 	if err != nil {
-		// Malformed rules are rejected later with a precise error. Assume DNS is
-		// needed so a bad request cannot silently strip resolver access.
 		return true
 	}
 	return slices.ContainsFunc(targets, func(t cubevs.L7Target) bool {
 		return cubevs.IsAllowOutDomainTarget(t.Host)
 	})
+}
+
+// domainsIntersect reports whether two normalized domain patterns (exact,
+// "*.base", or "*") can match a common hostname.
+func domainsIntersect(rawA, rawB string) bool {
+	a := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(rawA), "."))
+	b := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(rawB), "."))
+	if a == "" || b == "" {
+		return false
+	}
+	if a == "*" || b == "*" {
+		return true
+	}
+	wildA := strings.HasPrefix(a, "*.")
+	wildB := strings.HasPrefix(b, "*.")
+	switch {
+	case !wildA && !wildB:
+		return a == b
+	case wildA && !wildB:
+		baseA := a[2:]
+		return strings.HasSuffix(b, "."+baseA) && len(b) > len(baseA)+1
+	case !wildA && wildB:
+		baseB := b[2:]
+		return strings.HasSuffix(a, "."+baseB) && len(a) > len(baseB)+1
+	default:
+		baseA := a[2:]
+		baseB := b[2:]
+		return baseA == baseB ||
+			strings.HasSuffix(baseA, "."+baseB) ||
+			strings.HasSuffix(baseB, "."+baseA)
+	}
+}
+
+type allowOutDomainSpec struct {
+	raw    string
+	domain string
+	port   uint16
+	scheme uint8
+}
+
+func splitAllowOutDomainsAndIPs(allowOut []string) (ipTargets []string, domains []allowOutDomainSpec, err error) {
+	for _, raw := range allowOut {
+		dom, port, scheme, isDom, perr := cubevs.ParseAllowOutDomainTarget(raw)
+		if perr != nil {
+			return nil, nil, perr
+		}
+		if isDom {
+			domains = append(domains, allowOutDomainSpec{
+				raw:    raw,
+				domain: dom,
+				port:   port,
+				scheme: scheme,
+			})
+		} else {
+			ipTargets = append(ipTargets, raw)
+		}
+	}
+	return ipTargets, domains, nil
+}
+
+func ruleEffectivePorts(match *EgressRuleMatch) ([]cubevs.L7Port, error) {
+	port, scheme, err := extractL7PortScheme(match)
+	if err != nil {
+		return nil, err
+	}
+	if port == 0 && scheme == cubevs.L7SchemeNone {
+		return []cubevs.L7Port{
+			{Port: 80, Scheme: cubevs.L7SchemeHTTP},
+			{Port: 443, Scheme: cubevs.L7SchemeHTTPS},
+		}, nil
+	}
+	return []cubevs.L7Port{{Port: port, Scheme: scheme}}, nil
+}
+
+func ruleMatchDomains(match *EgressRuleMatch) []string {
+	if match == nil {
+		return nil
+	}
+	var out []string
+	if match.SNI != nil {
+		s := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(*match.SNI), "."))
+		if s != "" {
+			out = append(out, s)
+		}
+	}
+	if match.Host != nil {
+		h := strings.TrimSpace(*match.Host)
+		if host, _, err := net.SplitHostPort(h); err == nil {
+			h = host
+		}
+		h = strings.ToLower(strings.TrimSuffix(h, "."))
+		if h != "" && net.ParseIP(h) == nil {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+// checkAllowOutRuleOverlap enforces Option A: an allow_out domain entry and a
+// network.rules entry must not overlap on the same port with intersecting
+// domain sets (exact, *.base, or *).
+func checkAllowOutRuleOverlap(domains []allowOutDomainSpec, rules []*EgressRule) error {
+	if len(domains) == 0 || len(rules) == 0 {
+		return nil
+	}
+	for _, d := range domains {
+		var dPorts []uint16
+		if d.port == 0 {
+			dPorts = []uint16{80, 443}
+		} else {
+			dPorts = []uint16{d.port}
+		}
+		for i, r := range rules {
+			if r == nil || r.Match == nil {
+				continue
+			}
+			rPorts, err := ruleEffectivePorts(r.Match)
+			if err != nil {
+				return fmt.Errorf("network.rules[%d] %q: %w", i, r.Name, err)
+			}
+			rDomains := ruleMatchDomains(r.Match)
+			// A rule with neither SNI nor Host (e.g. path-only match) matches any domain.
+			if len(rDomains) == 0 {
+				rDomains = []string{"*"}
+			}
+			for _, dp := range dPorts {
+				for _, rp := range rPorts {
+					if dp != rp.Port {
+						continue
+					}
+					for _, rd := range rDomains {
+						if domainsIntersect(d.domain, rd) {
+							return fmt.Errorf(
+								"allow_out domain %q overlaps with network.rules[%d] %q (%q) on port %d; configure all rules for this domain and port in network.rules",
+								d.raw, i, r.Name, rd, dp,
+							)
+						}
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// validateRuleSchemeConstraints enforces scheme-specific constraints on rules
+// (e.g. scheme == "tls" forbids host, method, path, and action.inject).
+func validateRuleSchemeConstraints(i int, r *EgressRule) error {
+	if r == nil || r.Match == nil {
+		return nil
+	}
+	_, scheme, err := extractL7PortScheme(r.Match)
+	if err != nil {
+		return fmt.Errorf("network.rules[%d] %q: %w", i, r.Name, err)
+	}
+	if scheme == cubevs.L7SchemeTLS {
+		if r.Match.Host != nil {
+			return fmt.Errorf("network.rules[%d] %q: scheme tls does not support match.host", i, r.Name)
+		}
+		if len(r.Match.Method) > 0 {
+			return fmt.Errorf("network.rules[%d] %q: scheme tls does not support match.method", i, r.Name)
+		}
+		if r.Match.Path != nil {
+			return fmt.Errorf("network.rules[%d] %q: scheme tls does not support match.path", i, r.Name)
+		}
+		if r.Action != nil && len(r.Action.Inject) > 0 {
+			return fmt.Errorf("network.rules[%d] %q: scheme tls does not support action.inject", i, r.Name)
+		}
+	}
+	return nil
+}
+
+// extractL7SteerPorts computes the deduplicated per-sandbox static L7 steering
+// table from allow_out domains and network.rules, enforcing single scheme per
+// port and at most maxL7SteerPortsPerSandbox (8) ports.
+func extractL7SteerPorts(domains []allowOutDomainSpec, rules []*EgressRule) ([]cubevs.L7Port, error) {
+	byPort := map[uint16]uint8{}
+	add := func(src string, port uint16, scheme uint8) error {
+		if existing, ok := byPort[port]; ok {
+			if existing != scheme {
+				return fmt.Errorf("%s: conflicting L7 scheme on port %d (%s vs %s)",
+					src, port, l7SchemeName(existing), l7SchemeName(scheme))
+			}
+			return nil
+		}
+		byPort[port] = scheme
+		return nil
+	}
+
+	for _, d := range domains {
+		if d.port == 0 {
+			if err := add(fmt.Sprintf("allow_out %q", d.raw), 80, cubevs.L7SchemeHTTP); err != nil {
+				return nil, err
+			}
+			if err := add(fmt.Sprintf("allow_out %q", d.raw), 443, cubevs.L7SchemeHTTPS); err != nil {
+				return nil, err
+			}
+		} else {
+			if err := add(fmt.Sprintf("allow_out %q", d.raw), d.port, d.scheme); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	for i, r := range rules {
+		if r == nil || r.Match == nil {
+			continue
+		}
+		if err := validateRuleSchemeConstraints(i, r); err != nil {
+			return nil, err
+		}
+		ports, err := ruleEffectivePorts(r.Match)
+		if err != nil {
+			return nil, fmt.Errorf("network.rules[%d] %q: %w", i, r.Name, err)
+		}
+		// Only rules that match a domain (or catch-all / hostless rules) need
+		// wildcard per-sandbox port steering; IP-only rules steer via allow_out_v3
+		// AND we still keep port-scheme consistency across the sandbox.
+		for _, p := range ports {
+			if err := add(fmt.Sprintf("network.rules[%d] %q", i, r.Name), p.Port, p.Scheme); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	if len(byPort) == 0 {
+		return nil, nil
+	}
+	if len(byPort) > maxL7SteerPortsPerSandbox {
+		return nil, fmt.Errorf("policy steers %d L7 ports, exceeding maximum %d per sandbox",
+			len(byPort), maxL7SteerPortsPerSandbox)
+	}
+	keys := make([]uint16, 0, len(byPort))
+	for port := range byPort {
+		keys = append(keys, port)
+	}
+	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
+	out := make([]cubevs.L7Port, 0, len(keys))
+	for _, port := range keys {
+		out = append(out, cubevs.L7Port{Port: port, Scheme: byPort[port]})
+	}
+	return out, nil
+}
+
+func l7SchemeName(scheme uint8) string {
+	switch scheme {
+	case cubevs.L7SchemeHTTP:
+		return "http"
+	case cubevs.L7SchemeHTTPS:
+		return "https"
+	case cubevs.L7SchemeTLS:
+		return "tls"
+	default:
+		return fmt.Sprintf("unknown(%d)", scheme)
+	}
 }
 
 func cubeVSTapRegistration(cfg *CubeNetworkConfig) (cubevs.MVMOptions, error) {
@@ -205,10 +439,18 @@ func cubeVSTapRegistration(cfg *CubeNetworkConfig) (cubevs.MVMOptions, error) {
 		allowInternetAccess := true
 		opts.AllowInternetAccess = &allowInternetAccess
 	}
-	if len(cfg.AllowOut) > 0 {
-		allowOut := append([]string(nil), cfg.AllowOut...)
-		opts.AllowOut = &allowOut
+
+	ipAllowOut, allowDomains, err := splitAllowOutDomainsAndIPs(cfg.AllowOut)
+	if err != nil {
+		return cubevs.MVMOptions{}, err
 	}
+	if err := checkAllowOutRuleOverlap(allowDomains, cfg.Rules); err != nil {
+		return cubevs.MVMOptions{}, err
+	}
+	if len(ipAllowOut) > 0 {
+		opts.AllowOut = &ipAllowOut
+	}
+
 	l7AllowOut, err := extractL7AllowOutTargetsFromRules(cfg.Rules)
 	if err != nil {
 		return cubevs.MVMOptions{}, err
@@ -216,11 +458,15 @@ func cubeVSTapRegistration(cfg *CubeNetworkConfig) (cubevs.MVMOptions, error) {
 	if len(l7AllowOut) > 0 {
 		opts.L7AllowOut = &l7AllowOut
 	}
-	catchAll, err := catchAllFromRules(cfg.Rules)
+
+	steerPorts, err := extractL7SteerPorts(allowDomains, cfg.Rules)
 	if err != nil {
 		return cubevs.MVMOptions{}, err
 	}
-	opts.DNSCatchAll = catchAll
+	if len(steerPorts) > 0 {
+		opts.L7SteerPorts = &steerPorts
+	}
+
 	if len(cfg.DenyOut) > 0 {
 		denyOut := append([]string(nil), cfg.DenyOut...)
 		opts.DenyOut = &denyOut
@@ -228,17 +474,65 @@ func cubeVSTapRegistration(cfg *CubeNetworkConfig) (cubevs.MVMOptions, error) {
 	return opts, nil
 }
 
+// synthesizeAllowOutDomainRules translates allow_out domain targets into
+// CubeEgress allow rules so CubeEgress enforces domain allowlisting via static
+// port-based TPROXY steering.
+func synthesizeAllowOutDomainRules(allowOut []string) ([]cubeegress.RuleInput, error) {
+	_, domains, err := splitAllowOutDomainsAndIPs(allowOut)
+	if err != nil {
+		return nil, err
+	}
+	if len(domains) == 0 {
+		return nil, nil
+	}
+	type synthKey struct {
+		domain string
+		port   uint16
+		scheme uint8
+	}
+	seen := make(map[synthKey]struct{}, len(domains)*2)
+	var out []cubeegress.RuleInput
+	appendRule := func(domain string, port uint16, scheme uint8) {
+		k := synthKey{domain: domain, port: port, scheme: scheme}
+		if _, dup := seen[k]; dup {
+			return
+		}
+		seen[k] = struct{}{}
+		schemeStr := l7SchemeName(scheme)
+		p := int(port)
+		dom := domain
+		match := &cubeegress.MatchInput{
+			Scheme: &schemeStr,
+			Port:   &p,
+		}
+		switch scheme {
+		case cubevs.L7SchemeHTTP:
+			match.Host = &dom
+		case cubevs.L7SchemeHTTPS:
+			match.SNI = &dom
+			match.Host = &dom
+		case cubevs.L7SchemeTLS:
+			match.SNI = &dom
+		}
+		out = append(out, cubeegress.RuleInput{
+			Name:   fmt.Sprintf("__cube_allow_out__:%s:%d:%s", domain, port, schemeStr),
+			Match:  match,
+			Action: &cubeegress.ActionInput{Allow: true},
+		})
+	}
+	for _, d := range domains {
+		if d.port == 0 {
+			appendRule(d.domain, 80, cubevs.L7SchemeHTTP)
+			appendRule(d.domain, 443, cubevs.L7SchemeHTTPS)
+		} else {
+			appendRule(d.domain, d.port, d.scheme)
+		}
+	}
+	return out, nil
+}
+
 // extractL7AllowOutTargetsFromRules walks the L7 rule list and produces the
-// (host, port, scheme) tuples cubevs needs for its per-host dns_allow_v2 /
-// allow_out_v3 port set. SNI-only rules and rules without a Match.Host are
-// treated as legacy port-agnostic entries — they expand to {80/http, 443/https}
-// downstream in buildL7Plan. Rules that specify a Port MUST also specify a
-// scheme ("http" or "https"). Any invalid port/scheme pair rejects the whole
-// projection so CubeVS and CubeEgress cannot observe different policies.
-//
-// Duplicate (host, port, scheme) tuples are deduplicated to keep the map
-// value's port_count within maxL7PortsPerHost when a user attaches the same
-// port to several rules.
+// (host, port, scheme) tuples cubevs needs.
 func extractL7AllowOutTargetsFromRules(rules []*EgressRule) ([]cubevs.L7Target, error) {
 	type key struct {
 		host   string
@@ -263,17 +557,16 @@ func extractL7AllowOutTargetsFromRules(rules []*EgressRule) ([]cubevs.L7Target, 
 		if rule == nil || rule.Match == nil {
 			continue
 		}
+		if err := validateRuleSchemeConstraints(i, rule); err != nil {
+			return nil, err
+		}
 		port, scheme, err := extractL7PortScheme(rule.Match)
 		if err != nil {
 			return nil, fmt.Errorf("network.rules[%d] %q: %w", i, rule.Name, err)
 		}
-		// A "*" host or SNI is one dns_allow catch-all, not a per-name target.
-		// The other field on the same rule is not extracted either.
 		if matchIsCatchAll(rule.Match) {
 			continue
 		}
-		// A rule carrying both SNI and Host projects BOTH as L7 targets (SNI
-		// first, then Host), not Host alone.
 		if rule.Match.SNI != nil {
 			host, ok := normalizeL7DomainTarget(*rule.Match.SNI)
 			add(host, ok, port, scheme)
@@ -290,97 +583,19 @@ func matchIsCatchAll(match *EgressRuleMatch) bool {
 	if match == nil {
 		return false
 	}
-	if match.SNI != nil && cubevs.IsDNSCatchAll(*match.SNI) {
+	if match.SNI != nil && isCatchAllToken(*match.SNI) {
 		return true
 	}
-	return match.Host != nil && cubevs.IsDNSCatchAll(*match.Host)
-}
-
-// catchAllFromRules folds every "*" rule into one DNS catch-all. Nil means
-// the policy has none. Port handling matches a per-host L7 rule:
-//
-//   - port and scheme both omitted → the default set, and does not by itself
-//     make the set explicit
-//   - scheme only → that scheme's default port (http → 80, https → 443)
-//   - port and scheme → that exact tuple
-//
-// The returned Ports slice is empty only when every catch-all rule omitted
-// both fields, so the datapath keeps port_count 0. The moment any rule names
-// a scheme or a port, the merged set is explicit, including defaults expanded
-// from a sibling unspecified rule. The same port with two schemes is rejected.
-func catchAllFromRules(rules []*EgressRule) (*cubevs.DNSCatchAll, error) {
-	ports := map[uint16]uint8{}
-	var order []uint16
-	found := false
-	anyExplicit := false
-	add := func(index int, name string, port uint16, scheme uint8) error {
-		if existing, ok := ports[port]; ok && existing != scheme {
-			return fmt.Errorf("network.rules[%d] %q: catch-all port %d scheme conflict", index, name, port)
-		}
-		if _, ok := ports[port]; !ok {
-			order = append(order, port)
-		}
-		ports[port] = scheme
-		return nil
-	}
-	for i, rule := range rules {
-		if rule == nil || rule.Match == nil || !matchIsCatchAll(rule.Match) {
-			continue
-		}
-		found = true
-		port, scheme, err := extractL7PortScheme(rule.Match)
-		if err != nil {
-			return nil, fmt.Errorf("network.rules[%d] %q: %w", i, rule.Name, err)
-		}
-		if port == 0 && scheme == cubevs.L7SchemeNone {
-			if err := add(i, rule.Name, 80, cubevs.L7SchemeHTTP); err != nil {
-				return nil, err
-			}
-			if err := add(i, rule.Name, 443, cubevs.L7SchemeHTTPS); err != nil {
-				return nil, err
-			}
-			continue
-		}
-		anyExplicit = true
-		if err := add(i, rule.Name, port, scheme); err != nil {
-			return nil, err
-		}
-	}
-	if !found {
-		return nil, nil
-	}
-	if !anyExplicit {
-		return &cubevs.DNSCatchAll{}, nil
-	}
-	out := make([]cubevs.DNSCatchAllPort, 0, len(order))
-	for _, port := range order {
-		out = append(out, cubevs.DNSCatchAllPort{Port: port, Scheme: ports[port]})
-	}
-	return &cubevs.DNSCatchAll{Ports: out}, nil
+	return match.Host != nil && isCatchAllToken(*match.Host)
 }
 
 // extractL7PortScheme reads Match.Port + Match.Scheme and normalises them into
 // cubevs.L7Target's numeric representation.
-//
-//   - Port set, Scheme nil → invalid (port without scheme cannot decide the
-//     nginx listener); reject.
-//   - Port nil, Scheme set  → fill in the scheme's default port (http → 80,
-//     https → 443). Callers that only want to say "https on this host" can
-//     omit port and get the conventional default.
-//   - Port set, Scheme set  → new port-scoped feature: exact tuple.
-//   - Both nil              → legacy: buildL7Plan expands to
-//     {80/http, 443/https}.
-//
-// Any recognised, non-empty Scheme string is normalised to lowercase and
-// stripped of surrounding whitespace before comparison — the wire form is
-// case-insensitive.
 func extractL7PortScheme(match *EgressRuleMatch) (uint16, uint8, error) {
 	if match.Port == nil && match.Scheme == nil {
-		// Legacy: buildL7Plan will expand to {80/http, 443/https}.
 		return 0, cubevs.L7SchemeNone, nil
 	}
 
-	// Scheme presence guides port validation. Decode it first (nil is fine).
 	var schemeValue uint8 = cubevs.L7SchemeNone
 	if match.Scheme != nil {
 		switch strings.ToLower(strings.TrimSpace(*match.Scheme)) {
@@ -388,13 +603,17 @@ func extractL7PortScheme(match *EgressRuleMatch) (uint16, uint8, error) {
 			schemeValue = cubevs.L7SchemeHTTP
 		case "https":
 			schemeValue = cubevs.L7SchemeHTTPS
+		case "tls":
+			schemeValue = cubevs.L7SchemeTLS
 		default:
-			return 0, 0, fmt.Errorf("scheme must be http or https, got %q", *match.Scheme)
+			return 0, 0, fmt.Errorf("scheme must be http, https, or tls, got %q", *match.Scheme)
 		}
 	}
 
 	if match.Port == nil {
-		// Scheme only → fill in scheme's canonical default port.
+		if schemeValue == cubevs.L7SchemeTLS {
+			return 0, 0, errors.New("scheme tls requires an explicit port")
+		}
 		return defaultPortForScheme(schemeValue), schemeValue, nil
 	}
 
@@ -409,9 +628,6 @@ func extractL7PortScheme(match *EgressRuleMatch) (uint16, uint8, error) {
 	return uint16(p), schemeValue, nil
 }
 
-// defaultPortForScheme returns the conventional port for a bare scheme.
-// http → 80, https → 443. Any other scheme value returns 0 (should never be
-// reached: extractL7PortScheme rejects unknown schemes before calling this).
 func defaultPortForScheme(scheme uint8) uint16 {
 	switch scheme {
 	case cubevs.L7SchemeHTTP:
@@ -423,9 +639,6 @@ func defaultPortForScheme(scheme uint8) uint16 {
 	}
 }
 
-// normalizeL7DomainTarget canonicalizes a DNS name or wildcard suffix for the
-// eBPF-side allow list. Dotted-decimal strings are rejected here so malformed
-// IPv4 values do not get treated as domains.
 func normalizeL7DomainTarget(raw string) (string, bool) {
 	domain := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(raw), "."))
 	if isDottedDecimalLikeL7Target(domain) || !isValidL7DomainName(domain) {
@@ -434,9 +647,6 @@ func normalizeL7DomainTarget(raw string) (string, bool) {
 	return domain, true
 }
 
-// normalizeL7HostTarget accepts the Host match forms that can be represented in
-// cubevs: IPv4, IPv4 CIDR, domain name, or wildcard domain. IPv6 is ignored
-// because the current sandbox datapath is IPv4-only.
 func normalizeL7HostTarget(raw string) (string, bool) {
 	target := strings.TrimSpace(raw)
 	if target == "" {
@@ -465,8 +675,6 @@ func normalizeL7HostTarget(raw string) (string, bool) {
 	return normalizeL7DomainTarget(target)
 }
 
-// isDottedDecimalLikeL7Target catches strings such as "999.1.2.3" so they are
-// not accidentally accepted as domain names after net.ParseIP rejects them.
 func isDottedDecimalLikeL7Target(target string) bool {
 	parts := strings.Split(strings.TrimSuffix(target, "."), ".")
 	if len(parts) != net.IPv4len {
@@ -485,8 +693,6 @@ func isDottedDecimalLikeL7Target(target string) bool {
 	return true
 }
 
-// isValidL7DomainName validates the conservative subset supported by the
-// datapath allow list: ordinary labels plus a single leading wildcard label.
 func isValidL7DomainName(domain string) bool {
 	if domain == "" || len(domain) >= 254 {
 		return false
@@ -515,7 +721,6 @@ func isValidL7DomainName(domain string) bool {
 	return true
 }
 
-// nonEmpty returns value unless it is empty, in which case fallback is used.
 func nonEmpty(value, fallback string) string {
 	if value != "" {
 		return value
@@ -523,7 +728,6 @@ func nonEmpty(value, fallback string) string {
 	return fallback
 }
 
-// cloneStringMap makes response metadata independent from the stored map.
 func cloneStringMap(in map[string]string) map[string]string {
 	out := make(map[string]string, len(in))
 	for k, v := range in {
@@ -532,12 +736,6 @@ func cloneStringMap(in map[string]string) map[string]string {
 	return out
 }
 
-// withOperatorAllowOut composes deployment policy at installation time. Keep
-// platform grants out of persisted caller policy so a restart can revoke them.
-// Port-scoped TCP entries (<ip>:<port>:tcp) that match an L7 rule on the same
-// (ip, port) are skipped because the L7 rule already permits and intercepts
-// that exact tuple; appending both would trigger CubeVS's L7/L4 port conflict
-// rejection.
 func withOperatorAllowOut(cfg *CubeNetworkConfig, targets []string) *CubeNetworkConfig {
 	if len(targets) == 0 {
 		return cfg

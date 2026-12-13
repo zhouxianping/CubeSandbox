@@ -23,8 +23,9 @@
 --   exfiltration channel. Operators must keep the source of truth
 --   externally (control plane / config store).
 
-local cjson  = require "cjson.safe"
-local policy = require "policy"
+local cjson             = require "cjson.safe"
+local policy            = require "policy"
+local upstream_resolver = require "upstream_resolver"
 
 local _M = {}
 
@@ -125,11 +126,48 @@ local function h_get_policy(sandbox_ip)
     return send_json(200, redact_policy(p))
 end
 
+local function sync_to_stream(op, sandbox_ip, body)
+    local port = tonumber(os.getenv("CUBE_EGRESS_STREAM_SYNC_PORT")) or 9092
+    if port <= 0 then return true, nil end
+
+    local sock = ngx.socket.tcp()
+    sock:settimeout(3000)
+    local ok, err = sock:connect("127.0.0.1", port)
+    if not ok then
+        return nil, "stream sync connect failed: " .. tostring(err)
+    end
+    local payload, eerr = cjson.encode({ op = op, sandbox_ip = sandbox_ip, body = body })
+    if not payload then
+        sock:close()
+        return nil, "stream sync encode failed: " .. tostring(eerr)
+    end
+    local _, serr = sock:send(payload .. "\n")
+    if serr then
+        sock:close()
+        return nil, "stream sync send failed: " .. tostring(serr)
+    end
+    local line, rerr = sock:receive("*l")
+    sock:close()
+    if not line then
+        return nil, "stream sync read failed: " .. tostring(rerr)
+    end
+    local resp = cjson.decode(line)
+    if type(resp) ~= "table" or not resp.ok then
+        return nil, "stream sync rejected: " .. tostring(resp and resp.error or line)
+    end
+    return true, nil
+end
+
 local function h_put_policy(sandbox_ip)
     local body, err = read_json_body()
     if not body then return err_response(400, err) end
     local ok, perr = policy.put(sandbox_ip, body)
     if not ok then return err_response(400, perr) end
+    local sok, serr = sync_to_stream("put", sandbox_ip, body)
+    if not sok then
+        ngx.log(ngx.ERR, "[admin] ", serr)
+        return err_response(500, serr)
+    end
     return send_json(200, { ok = true })
 end
 
@@ -138,12 +176,22 @@ local function h_patch_policy(sandbox_ip)
     if not body then return err_response(400, err) end
     local ok, perr = policy.patch(sandbox_ip, body)
     if not ok then return err_response(400, perr) end
+    local sok, serr = sync_to_stream("patch", sandbox_ip, body)
+    if not sok then
+        ngx.log(ngx.ERR, "[admin] ", serr)
+        return err_response(500, serr)
+    end
     return send_json(200, { ok = true })
 end
 
 local function h_delete_policy(sandbox_ip)
     local ok, err = policy.delete(sandbox_ip)
     if not ok then return err_response(400, err) end
+    local sok, serr = sync_to_stream("delete", sandbox_ip, nil)
+    if not sok then
+        ngx.log(ngx.ERR, "[admin] ", serr)
+        return err_response(500, serr)
+    end
     return send_json(200, { ok = true })
 end
 
@@ -173,9 +221,27 @@ local function h_health()
     })
 end
 
+local function h_get_global_egress()
+    return send_json(200, upstream_resolver.get_global_egress())
+end
+
+local function h_put_global_egress()
+    local body, err = read_json_body()
+    if not body then return err_response(400, err) end
+    local ok, perr = upstream_resolver.set_global_egress(body)
+    if not ok then return err_response(400, perr) end
+    local sok, serr = sync_to_stream("global_egress", nil, body)
+    if not sok then
+        ngx.log(ngx.ERR, "[admin] ", serr)
+        return err_response(500, serr)
+    end
+    return send_json(200, { ok = true })
+end
+
 local function h_dump()
     return send_json(200, {
-        policies = redact_dump(policy.dump_all()),
+        policies      = redact_dump(policy.dump_all()),
+        global_egress = upstream_resolver.get_global_egress(),
     })
 end
 
@@ -185,13 +251,15 @@ end
 -- The capturing flag tells the dispatcher whether the pattern has a
 -- capture group; when true, the captured string is passed to handler.
 local routes = {
-    {"GET",    "^/admin/v1/health$",                     h_health,         false},
-    {"GET",    "^/admin/v1/dump$",                       h_dump,           false},
-    {"GET",    "^/admin/v1/policies$",                   h_get_policies,   false},
-    {"GET",    "^/admin/v1/policies/([%d%.]+)$",         h_get_policy,     true},
-    {"PUT",    "^/admin/v1/policies/([%d%.]+)$",         h_put_policy,     true},
-    {"PATCH",  "^/admin/v1/policies/([%d%.]+)$",         h_patch_policy,   true},
-    {"DELETE", "^/admin/v1/policies/([%d%.]+)$",         h_delete_policy,  true},
+    {"GET",    "^/admin/v1/health$",                     h_health,            false},
+    {"GET",    "^/admin/v1/dump$",                       h_dump,              false},
+    {"GET",    "^/admin/v1/global%-egress$",             h_get_global_egress, false},
+    {"PUT",    "^/admin/v1/global%-egress$",             h_put_global_egress, false},
+    {"GET",    "^/admin/v1/policies$",                   h_get_policies,      false},
+    {"GET",    "^/admin/v1/policies/([%d%.]+)$",         h_get_policy,        true},
+    {"PUT",    "^/admin/v1/policies/([%d%.]+)$",         h_put_policy,        true},
+    {"PATCH",  "^/admin/v1/policies/([%d%.]+)$",         h_patch_policy,      true},
+    {"DELETE", "^/admin/v1/policies/([%d%.]+)$",         h_delete_policy,     true},
 }
 
 function _M.dispatch()

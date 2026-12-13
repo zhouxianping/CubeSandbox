@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Literal, Optional
 
 
-Scheme = Literal["http", "https"]
+Scheme = Literal["http", "https", "tls"]
 
 Method = Literal[
     "GET", "HEAD", "POST", "PUT", "PATCH",
@@ -38,7 +38,7 @@ def _validate_inject_secret(secret: Any, field: str) -> None:
 
 
 def _validate_scheme(value: Any, field: str) -> Optional[str]:
-    """Normalize *value* (strip + lowercase) and validate against http/https.
+    """Normalize *value* (strip + lowercase) and validate against http/https/tls.
 
     Returns the normalized scheme, or ``None`` when *value* is ``None``.
     Scheme matching is case-insensitive across the stack (Lua
@@ -49,11 +49,31 @@ def _validate_scheme(value: Any, field: str) -> Optional[str]:
     if value is None:
         return None
     if not isinstance(value, str):
-        raise ValueError(f"{field} must be 'http' or 'https', got {value!r}")
+        raise ValueError(f"{field} must be 'http', 'https', or 'tls', got {value!r}")
     normalized = value.strip().lower()
-    if normalized not in ("http", "https"):
-        raise ValueError(f"{field} must be 'http' or 'https', got {value!r}")
+    if normalized not in ("http", "https", "tls"):
+        raise ValueError(f"{field} must be 'http', 'https', or 'tls', got {value!r}")
     return normalized
+
+
+def _validate_tls_match(
+    scheme: Optional[str],
+    port: Optional[int],
+    host: Any,
+    method: Any,
+    path: Any,
+    prefix: str,
+) -> None:
+    if scheme != "tls":
+        return
+    if port is None:
+        raise ValueError(f"{prefix}.scheme 'tls' requires {prefix}.port to be set")
+    if isinstance(host, str) and host.strip():
+        raise ValueError(f"{prefix}.scheme 'tls' does not support {prefix}.host (use sni)")
+    if method:
+        raise ValueError(f"{prefix}.scheme 'tls' does not support {prefix}.method")
+    if isinstance(path, str) and path.strip():
+        raise ValueError(f"{prefix}.scheme 'tls' does not support {prefix}.path")
 
 
 @dataclass
@@ -95,6 +115,9 @@ class Match:
                 raise ValueError(f"Match.port must be in [1, 65535], got {self.port}")
             if self.scheme is None:
                 raise ValueError("Match.port requires Match.scheme to be set")
+        _validate_tls_match(
+            self.scheme, self.port, self.host, self.method, self.path, "Match"
+        )
         if self.scheme is not None and self.port is None:
             # Legacy shape: scheme alone (no port) is still accepted server-side
             # as a match qualifier that filters by HTTP vs HTTPS on the default
@@ -175,6 +198,10 @@ class Rule:
     match: Match
     action: Action
 
+    def __post_init__(self) -> None:
+        if self.match.scheme == "tls" and self.action.inject:
+            raise ValueError("Rule with scheme 'tls' does not support action.inject")
+
     def to_wire(self) -> Dict[str, Any]:
         return {
             "name": self.name,
@@ -213,6 +240,9 @@ def _normalize_match_dict(m: Dict[str, Any]) -> Dict[str, Any]:
             raise ValueError(f"match.port must be in [1, 65535], got {port}")
         if scheme is None:
             raise ValueError("match.port requires match.scheme to be set")
+    _validate_tls_match(
+        scheme, port, out.get("host"), out.get("method"), out.get("path"), "match"
+    )
     return out
 
 
@@ -253,6 +283,13 @@ def _serialize_rule(rule: Any) -> Dict[str, Any]:
         out["match"] = _normalize_match_dict(rule["match"])
     if "action" in rule and rule["action"] is not None:
         out["action"] = _normalize_action_dict(rule["action"])
+    if (
+        isinstance(out.get("match"), dict)
+        and out["match"].get("scheme") == "tls"
+        and isinstance(out.get("action"), dict)
+        and out["action"].get("inject")
+    ):
+        raise ValueError("Rule with scheme 'tls' does not support action.inject")
     return out
 
 
@@ -549,11 +586,11 @@ def _is_port_scoped_target(target: str) -> bool:
 
 
 def _parse_port_scoped_target(target: str) -> str:
-    """Parse ``"<host>:<port>:tcp|udp"`` or ``"<host>:icmp"`` and return the host.
+    """Parse ``"<ip>:<port>:tcp|udp"``, ``"<ip>:icmp"``, or ``"<domain>:<port>:http|https|tls"``.
 
-    Mirrors the server: a port requires tcp or udp, icmp takes no port, and the
-    host is a single IPv4 address or a domain (no CIDR). Raises
-    :class:`ApiError` (400) otherwise.
+    Returns the normalized host string (IPv4 or domain). Raises
+    :class:`ApiError` (400) on invalid syntax or disallowed protocol for the
+    host kind.
     """
     import ipaddress
 
@@ -563,20 +600,8 @@ def _parse_port_scoped_target(target: str) -> str:
         return ApiError(f"invalid allow_out target '{target}': {reason}", 400)
 
     parts = target.split(":")
-    if len(parts) == 2:
-        if parts[1].lower() != "icmp":
-            raise bad("want <host>:<port>:tcp, <host>:<port>:udp or <host>:icmp")
-    elif len(parts) == 3:
-        port, proto = parts[1], parts[2].lower()
-        if proto == "icmp":
-            raise bad("icmp takes no port, use <host>:icmp")
-        if proto not in ("tcp", "udp"):
-            raise bad("protocol must be tcp or udp")
-        canonical = port.isascii() and port.isdigit() and not port.startswith("0")
-        if not (canonical and len(port) <= 5 and int(port) <= 65535):
-            raise bad("port must be a decimal number in 1-65535")
-    else:
-        raise bad("want <host>:<port>:tcp, <host>:<port>:udp or <host>:icmp")
+    if len(parts) not in (2, 3):
+        raise bad("want <ip>:<port>:tcp|udp, <ip>:icmp, or <domain>:<port>:http|https|tls")
 
     host = parts[0]
     if "/" in host:
@@ -594,16 +619,43 @@ def _parse_port_scoped_target(target: str) -> str:
         host = addr
     if not host:
         raise bad("empty host")
+
+    is_ip = False
     try:
         if ipaddress.ip_address(host).version == 4:
-            return host
-        raise ApiError(f"unsupported allow_out IP target: {target}", 400)
+            is_ip = True
+        else:
+            raise ApiError(f"unsupported allow_out IP target: {target}", 400)
     except ValueError:
-        pass
-    if _is_dotted_decimal_like_target(host):
-        raise ApiError(f"unsupported allow_out IP target: {target}", 400)
-    if not _is_domain_allow_out_target(host):
-        raise ApiError(f"invalid allow_out domain target: {target}", 400)
+        if _is_dotted_decimal_like_target(host):
+            raise ApiError(f"unsupported allow_out IP target: {target}", 400)
+        if not _is_domain_allow_out_target(host):
+            raise ApiError(f"invalid allow_out domain target: {target}", 400)
+
+    if is_ip:
+        if len(parts) == 2:
+            if parts[1].lower() != "icmp":
+                raise bad("want <ip>:<port>:tcp, <ip>:<port>:udp or <ip>:icmp")
+            return host
+        port, proto = parts[1], parts[2].lower()
+        if proto == "icmp":
+            raise bad("icmp takes no port, use <ip>:icmp")
+        if proto not in ("tcp", "udp"):
+            raise bad("IP port-scoped protocol must be tcp or udp")
+        canonical = port.isascii() and port.isdigit() and not port.startswith("0")
+        if not (canonical and len(port) <= 5 and int(port) <= 65535):
+            raise bad("port must be a decimal number in 1-65535")
+        return host
+
+    # Domain target: must be <domain>:<port>:http|https|tls.
+    if len(parts) != 3:
+        raise bad("domain port-scoped targets must be <domain>:<port>:http|https|tls")
+    port, proto = parts[1], parts[2].lower()
+    if proto not in ("http", "https", "tls"):
+        raise bad("domain port-scoped protocol must be http, https or tls")
+    canonical = port.isascii() and port.isdigit() and not port.startswith("0")
+    if not (canonical and len(port) <= 5 and int(port) <= 65535):
+        raise bad("port must be a decimal number in 1-65535")
     return host
 
 

@@ -52,6 +52,7 @@ RUN apt update && \
 		zlib1g-dev
 
 COPY 0001-nginx-support-TPROXY-listeners-via-transparent-liste.patch /tmp/
+COPY 0002-nginx-stream-support-TPROXY-listeners-via-transparen.patch /tmp/
 
 RUN cd /tmp && \
 	curl -fsSL "https://openresty.org/download/openresty-${OPENRESTY_VERSION}.tar.gz" \
@@ -60,9 +61,12 @@ RUN cd /tmp && \
 	cd "openresty-${OPENRESTY_VERSION}" && \
 	test -d "bundle/nginx-${NGINX_VERSION}" && \
 	patch -p1 < /tmp/0001-nginx-support-TPROXY-listeners-via-transparent-liste.patch && \
+	patch -p1 < /tmp/0002-nginx-stream-support-TPROXY-listeners-via-transparen.patch && \
 	./configure \
 		--prefix=/usr/local/openresty \
-		--with-pcre-jit && \
+		--with-pcre-jit \
+		--with-stream \
+		--with-stream_ssl_preread_module && \
 	make -j && \
 	make install
 
@@ -83,6 +87,6 @@ COPY --from=builder /usr/local/openresty /usr/local/openresty
 
 WORKDIR /usr/local/openresty/nginx
 
-EXPOSE 8080 8443 9091
+EXPOSE 8080 8443 8444 9091
 
 CMD ["openresty", "-g", "daemon off;"]

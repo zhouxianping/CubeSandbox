@@ -80,8 +80,26 @@ class TestMatchPortValidation:
 
     @pytest.mark.parametrize("scheme", ["htps", "", 1])
     def test_invalid_scheme_rejected(self, scheme):
-        with pytest.raises(ValueError, match="http.*https"):
+        with pytest.raises(ValueError, match="http.*https.*tls"):
             Match(host="api.example.com", scheme=scheme)  # type: ignore[arg-type]
+
+    def test_tls_scheme_validation(self):
+        wire = Match(sni="grpc.example.com", port=9443, scheme="TLS").to_wire()
+        assert wire == {"sni": "grpc.example.com", "port": 9443, "scheme": "tls"}
+        with pytest.raises(ValueError, match="port"):
+            Match(sni="grpc.example.com", scheme="tls")
+        with pytest.raises(ValueError, match="host"):
+            Match(host="grpc.example.com", port=9443, scheme="tls")
+        with pytest.raises(ValueError, match="method"):
+            Match(sni="grpc.example.com", port=9443, scheme="tls", method=["GET"])
+        with pytest.raises(ValueError, match="path"):
+            Match(sni="grpc.example.com", port=9443, scheme="tls", path="/v1")
+        with pytest.raises(ValueError, match="inject"):
+            Rule(
+                name="bad",
+                match=Match(sni="grpc.example.com", port=9443, scheme="tls"),
+                action=Action(allow=True, inject=[Inject(header="X-A", secret="s")]),
+            )
 
 
 class TestNormalizeMatchDict:

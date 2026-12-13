@@ -28,7 +28,7 @@ local INDEX_KEY = "__index__"
 local INDEX_LOCK_KEY = "__index_lock__"
 local INDEX_LOCK_TIMEOUT_MS = 1000
 
-local MAX_L7_PORTS_PER_HOST = 8
+local MAX_L7_PORTS_PER_SANDBOX = 8
 
 -- ---------- validation ----------
 
@@ -112,42 +112,56 @@ local function normalize_identity(value)
     return identity
 end
 
-local function validate_match_tuples(match, rule_index, identities)
+local function validate_match_tuples(match, rule_index, sandbox_ports, action)
     local tuples, err = port_scheme.expand(match.port, match.scheme)
     if not tuples then
         return false, string.format("rules[%d].match.%s", rule_index, err)
     end
 
-    -- When both identities are present, Host is the policy aggregation key;
-    -- otherwise SNI is used. Request-time matching still evaluates both fields.
-    local raw_identity = match.host
-    if raw_identity == nil then raw_identity = match.sni end
-    if raw_identity == nil then return true end
-    local identity, identity_err = normalize_identity(raw_identity)
-    if not identity then
-        return false, string.format("rules[%d].match host/sni %q is invalid: %s",
-            rule_index, raw_identity, identity_err or "empty")
+    local norm_scheme = port_scheme.normalize_scheme(match.scheme)
+    if norm_scheme == "tls" then
+        if match.host ~= nil then
+            return false, string.format("rules[%d].match.host is not supported for tls scheme; use sni", rule_index)
+        end
+        if match.method ~= nil then
+            return false, string.format("rules[%d].match.method is not supported for tls scheme", rule_index)
+        end
+        if match.path ~= nil then
+            return false, string.format("rules[%d].match.path is not supported for tls scheme", rule_index)
+        end
+        if type(action) == "table" and type(action.inject) == "table" and #action.inject > 0 then
+            return false, string.format("rules[%d].action.inject is not supported for tls scheme", rule_index)
+        end
     end
 
-    local state = identities[identity]
-    if not state then
-        state = {count = 0, ports = {}}
-        identities[identity] = state
+    for _, field in ipairs({"host", "sni"}) do
+        local raw = match[field]
+        if raw ~= nil then
+            local identity, identity_err = normalize_identity(raw)
+            if not identity then
+                return false, string.format("rules[%d].match.%s %q is invalid: %s",
+                    rule_index, field, tostring(raw), identity_err or "empty")
+            end
+        end
     end
+
+    -- Per-sandbox port/scheme uniqueness: eBPF steers by (sandbox, dst_port),
+    -- so every port across the entire sandbox policy must map to one scheme
+    -- and total steered ports cannot exceed MAX_L7_PORTS_PER_SANDBOX.
     for _, tuple in ipairs(tuples) do
-        local existing = state.ports[tuple.port]
+        local existing = sandbox_ports.ports[tuple.port]
         if existing ~= nil and existing ~= tuple.scheme then
             return false, string.format(
-                "rules[%d].match conflicts for host %q port %d: %s vs %s",
-                rule_index, identity, tuple.port, existing, tuple.scheme)
+                "rules[%d].match conflicts on port %d: %s vs %s",
+                rule_index, tuple.port, existing, tuple.scheme)
         end
         if existing == nil then
-            state.ports[tuple.port] = tuple.scheme
-            state.count = state.count + 1
-            if state.count > MAX_L7_PORTS_PER_HOST then
+            sandbox_ports.ports[tuple.port] = tuple.scheme
+            sandbox_ports.count = sandbox_ports.count + 1
+            if sandbox_ports.count > MAX_L7_PORTS_PER_SANDBOX then
                 return false, string.format(
-                    "rules[%d].match exceeds %d L7 port tuples for host %q",
-                    rule_index, MAX_L7_PORTS_PER_HOST, identity)
+                    "rules[%d].match exceeds %d steered L7 ports per sandbox",
+                    rule_index, MAX_L7_PORTS_PER_SANDBOX)
             end
         end
     end
@@ -171,7 +185,7 @@ local function validate_policy(p)
         return false, "policy.rules must have at least one rule"
     end
     local seen_ids = {}
-    local identities = {}
+    local sandbox_ports = {count = 0, ports = {}}
     for i = 1, n do
         local r = p.rules[i]
         if type(r) ~= "table" then
@@ -187,11 +201,11 @@ local function validate_policy(p)
         if type(r.match) ~= "table" then
             return false, "rules[" .. i .. "].match required (object; empty {} allowed)"
         end
-        local match_ok, match_err = validate_match_tuples(r.match, i, identities)
-        if not match_ok then return false, match_err end
         if type(r.action) ~= "table" then
             return false, "rules[" .. i .. "].action required (object)"
         end
+        local match_ok, match_err = validate_match_tuples(r.match, i, sandbox_ports, r.action)
+        if not match_ok then return false, match_err end
         if type(r.action.allow) ~= "boolean" then
             return false, "rules[" .. i .. "].action.allow required (boolean)"
         end

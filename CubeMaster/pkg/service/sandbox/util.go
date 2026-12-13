@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net"
 	"net/url"
 	"strconv"
 	"strings"
@@ -107,6 +108,8 @@ func checkParam(req *types.CreateCubeSandboxReq) error {
 	return validateCubeNetworkConfig(req.CubeNetworkConfig)
 }
 
+const maxL7SteerPortsPerSandbox = 8
+
 // validateCubeNetworkConfig runs the server-side egress policy checks shared by
 // sandbox creation and in-place network updates, so the update path cannot
 // accept a policy that creation would have rejected.
@@ -123,8 +126,27 @@ func validateCubeNetworkConfig(cfg *types.CubeNetworkConfig) error {
 		if rule == nil {
 			continue
 		}
-		if err := validateEgressRuleMatch(rule.Match, i); err != nil {
+		if err := validateEgressRule(rule, i); err != nil {
 			return ret.Err(errorcode.ErrorCode_MasterParamsError, err.Error())
+		}
+	}
+	if err := validateAllowOutAndRules(cfg); err != nil {
+		return ret.Err(errorcode.ErrorCode_MasterParamsError, err.Error())
+	}
+	return nil
+}
+
+func validateEgressRule(rule *types.EgressRule, index int) error {
+	if rule == nil {
+		return nil
+	}
+	if err := validateEgressRuleMatch(rule.Match, index); err != nil {
+		return err
+	}
+	if rule.Match != nil && rule.Match.Scheme != nil &&
+		strings.EqualFold(strings.TrimSpace(*rule.Match.Scheme), "tls") {
+		if rule.Action != nil && len(rule.Action.Inject) > 0 {
+			return fmt.Errorf("network.rules[%d]: scheme 'tls' does not support action.inject", index)
 		}
 	}
 	return nil
@@ -133,7 +155,7 @@ func validateCubeNetworkConfig(cfg *types.CubeNetworkConfig) error {
 // validateEgressRuleMatch enforces the port/scheme contract on one egress
 // rule match, mirroring the SDK client-side check and the CubeEgress Lua
 // validation: a set Port must be in [1, 65535] and must be paired with
-// Scheme, and a set Scheme must be http or https (case-insensitive —
+// Scheme, and a set Scheme must be http, https, or tls (case-insensitive —
 // downstream normalizes to lowercase).
 func validateEgressRuleMatch(match *types.EgressRuleMatch, index int) error {
 	if match == nil {
@@ -149,11 +171,231 @@ func validateEgressRuleMatch(match *types.EgressRuleMatch, index int) error {
 	}
 	if match.Scheme != nil {
 		scheme := strings.ToLower(strings.TrimSpace(*match.Scheme))
-		if scheme != "http" && scheme != "https" {
-			return fmt.Errorf("network.rules[%d].match.scheme must be 'http' or 'https', got %q", index, *match.Scheme)
+		if scheme != "http" && scheme != "https" && scheme != "tls" {
+			return fmt.Errorf("network.rules[%d].match.scheme must be 'http', 'https', or 'tls', got %q", index, *match.Scheme)
+		}
+		if scheme == "tls" {
+			if match.Port == nil {
+				return fmt.Errorf("network.rules[%d]: scheme 'tls' requires match.port to be set", index)
+			}
+			if match.Host != nil && strings.TrimSpace(*match.Host) != "" {
+				return fmt.Errorf("network.rules[%d]: scheme 'tls' does not support match.host (use match.sni)", index)
+			}
+			if len(match.Method) > 0 {
+				return fmt.Errorf("network.rules[%d]: scheme 'tls' does not support match.method", index)
+			}
+			if match.Path != nil && strings.TrimSpace(*match.Path) != "" {
+				return fmt.Errorf("network.rules[%d]: scheme 'tls' does not support match.path", index)
+			}
 		}
 	}
 	return nil
+}
+
+type allowOutDomainPort struct {
+	raw    string
+	domain string
+	port   int
+	scheme string
+}
+
+func validateAllowOutAndRules(cfg *types.CubeNetworkConfig) error {
+	portSchemes := make(map[int]string)
+	addPortScheme := func(port int, scheme, source string) error {
+		if existing, ok := portSchemes[port]; ok {
+			if existing != scheme {
+				return fmt.Errorf("%s: conflicting L7 schemes on port %d (%q vs %q)", source, port, existing, scheme)
+			}
+			return nil
+		}
+		portSchemes[port] = scheme
+		return nil
+	}
+
+	var allowDomains []allowOutDomainPort
+	for _, raw := range cfg.AllowOut {
+		target := strings.TrimSpace(raw)
+		if target == "" {
+			continue
+		}
+		addr, _, _ := strings.Cut(target, "/")
+		if strings.Contains(target, ":") && !(strings.Contains(addr, ":") && net.ParseIP(addr) != nil) {
+			parts := strings.Split(target, ":")
+			host := parts[0]
+			if h, pfx, hasSlash := strings.Cut(host, "/"); hasSlash {
+				if pfx != "32" || net.ParseIP(h) == nil || net.ParseIP(h).To4() == nil {
+					return fmt.Errorf("invalid allow_out target %q: port-scoped target must be a single IPv4 address or domain", target)
+				}
+				host = h
+			}
+			if ip := net.ParseIP(host); ip != nil && ip.To4() != nil {
+				switch len(parts) {
+				case 2:
+					if !strings.EqualFold(parts[1], "icmp") {
+						return fmt.Errorf("invalid allow_out target %q: want <ip>:<port>:tcp|udp or <ip>:icmp", target)
+					}
+				case 3:
+					p, err := strconv.Atoi(parts[1])
+					proto := strings.ToLower(parts[2])
+					if err != nil || p < 1 || p > 65535 || (proto != "tcp" && proto != "udp") {
+						return fmt.Errorf("invalid allow_out target %q: IP port-scoped protocol must be tcp or udp with port 1-65535", target)
+					}
+				default:
+					return fmt.Errorf("invalid allow_out target %q", target)
+				}
+				continue
+			}
+			// Domain port-scoped target: must be `<domain>:<port>:http|https|tls`.
+			if len(parts) != 3 {
+				return fmt.Errorf("invalid allow_out target %q: domain port-scoped targets must be <domain>:<port>:http|https|tls", target)
+			}
+			p, err := strconv.Atoi(parts[1])
+			scheme := strings.ToLower(parts[2])
+			if err != nil || p < 1 || p > 65535 {
+				return fmt.Errorf("invalid allow_out target %q: port must be in 1-65535", target)
+			}
+			if scheme != "http" && scheme != "https" && scheme != "tls" {
+				return fmt.Errorf("invalid allow_out target %q: domain port-scoped protocol must be http, https or tls", target)
+			}
+			if err := addPortScheme(p, scheme, fmt.Sprintf("allow_out %q", target)); err != nil {
+				return err
+			}
+			allowDomains = append(allowDomains, allowOutDomainPort{
+				raw:    target,
+				domain: strings.ToLower(strings.TrimSuffix(host, ".")),
+				port:   p,
+				scheme: scheme,
+			})
+			continue
+		}
+		// Plain target: IP/CIDR vs bare domain.
+		if strings.Contains(target, "/") || net.ParseIP(target) != nil {
+			continue
+		}
+		dom := strings.ToLower(strings.TrimSuffix(target, "."))
+		if err := addPortScheme(80, "http", fmt.Sprintf("allow_out %q", target)); err != nil {
+			return err
+		}
+		if err := addPortScheme(443, "https", fmt.Sprintf("allow_out %q", target)); err != nil {
+			return err
+		}
+		allowDomains = append(allowDomains,
+			allowOutDomainPort{raw: target, domain: dom, port: 80, scheme: "http"},
+			allowOutDomainPort{raw: target, domain: dom, port: 443, scheme: "https"},
+		)
+	}
+
+	for i, rule := range cfg.Rules {
+		if rule == nil {
+			continue
+		}
+		var pairs []struct {
+			port   int
+			scheme string
+		}
+		var scheme string
+		if rule.Match != nil && rule.Match.Scheme != nil {
+			scheme = strings.ToLower(strings.TrimSpace(*rule.Match.Scheme))
+		}
+		switch {
+		case rule.Match != nil && rule.Match.Port != nil:
+			pairs = append(pairs, struct {
+				port   int
+				scheme string
+			}{*rule.Match.Port, scheme})
+		case scheme == "http":
+			pairs = append(pairs, struct {
+				port   int
+				scheme string
+			}{80, "http"})
+		case scheme == "https":
+			pairs = append(pairs, struct {
+				port   int
+				scheme string
+			}{443, "https"})
+		default:
+			pairs = append(pairs,
+				struct {
+					port   int
+					scheme string
+				}{80, "http"},
+				struct {
+					port   int
+					scheme string
+				}{443, "https"},
+			)
+		}
+
+		var ruleDomains []string
+		if rule.Match != nil {
+			if rule.Match.SNI != nil && strings.TrimSpace(*rule.Match.SNI) != "" {
+				ruleDomains = append(ruleDomains, strings.ToLower(strings.TrimSuffix(strings.TrimSpace(*rule.Match.SNI), ".")))
+			}
+			if rule.Match.Host != nil && strings.TrimSpace(*rule.Match.Host) != "" {
+				h := strings.TrimSpace(*rule.Match.Host)
+				if hostOnly, _, err := net.SplitHostPort(h); err == nil {
+					h = hostOnly
+				}
+				ruleDomains = append(ruleDomains, strings.ToLower(strings.TrimSuffix(h, ".")))
+			}
+		}
+		if len(ruleDomains) == 0 {
+			ruleDomains = []string{"*"}
+		}
+
+		for _, pair := range pairs {
+			if err := addPortScheme(pair.port, pair.scheme, fmt.Sprintf("network.rules[%d]", i)); err != nil {
+				return err
+			}
+			for _, ad := range allowDomains {
+				if ad.port != pair.port {
+					continue
+				}
+				for _, rd := range ruleDomains {
+					if net.ParseIP(rd) != nil {
+						continue
+					}
+					if domainsIntersect(ad.domain, rd) {
+						return fmt.Errorf("allow_out domain %q overlaps with network.rules[%d] (%q) on port %d: configure all rules for this domain and port in network.rules", ad.raw, i, rd, pair.port)
+					}
+				}
+			}
+		}
+	}
+
+	if len(portSchemes) > maxL7SteerPortsPerSandbox {
+		return fmt.Errorf("sandbox L7 steered ports exceed maximum %d: got %d", maxL7SteerPortsPerSandbox, len(portSchemes))
+	}
+	return nil
+}
+
+func domainsIntersect(a, b string) bool {
+	a = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(a), "."))
+	b = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(b), "."))
+	if a == "" || b == "" {
+		return false
+	}
+	if a == "*" || b == "*" {
+		return true
+	}
+	aWild := strings.HasPrefix(a, "*.")
+	bWild := strings.HasPrefix(b, "*.")
+	switch {
+	case !aWild && !bWild:
+		return a == b
+	case aWild && !bWild:
+		base := a[2:]
+		return len(b) > len(base)+1 && strings.HasSuffix(b, "."+base)
+	case !aWild && bWild:
+		base := b[2:]
+		return len(a) > len(base)+1 && strings.HasSuffix(a, "."+base)
+	default:
+		baseA := a[2:]
+		baseB := b[2:]
+		return baseA == baseB ||
+			(len(baseA) > len(baseB)+1 && strings.HasSuffix(baseA, "."+baseB)) ||
+			(len(baseB) > len(baseA)+1 && strings.HasSuffix(baseB, "."+baseA))
+	}
 }
 
 func validateMaskRequestHost(value string) error {

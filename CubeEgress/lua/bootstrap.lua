@@ -17,8 +17,9 @@
 -- and cosockets are available. We use lua-resty-http (installed in
 -- Dockerfile via luarocks).
 
-local cjson  = require "cjson.safe"
-local policy = require "policy"
+local cjson             = require "cjson.safe"
+local policy            = require "policy"
+local upstream_resolver = require "upstream_resolver"
 
 local _M = {}
 
@@ -126,6 +127,15 @@ function _M._apply(obj)
         ngx.log(ngx.EMERG, "[bootstrap] dump had policies but none loaded; fail-closed")
         set_status("failed")
         os.exit(1)
+    end
+
+    if obj.global_egress ~= nil then
+        local gok, gerr = upstream_resolver.set_global_egress(obj.global_egress)
+        if not gok then
+            ngx.log(ngx.EMERG, "[bootstrap] invalid global_egress in dump: ", tostring(gerr))
+            set_status("failed")
+            os.exit(1)
+        end
     end
 
     set_status("ready")

@@ -38,7 +38,8 @@ func TestActivityWireFormat(t *testing.T) {
 	}
 	if unsafe.Sizeof(mvmMetadata{}) != 128 ||
 		unsafe.Offsetof(mvmMetadata{}.LastActiveNS) != 80 ||
-		unsafe.Offsetof(mvmMetadata{}.Reserved) != 88 {
+		unsafe.Offsetof(mvmMetadata{}.L7Ports) != 88 ||
+		unsafe.Offsetof(mvmMetadata{}.Reserved) != 120 {
 		t.Fatal("TAP metadata ABI changed")
 	}
 }

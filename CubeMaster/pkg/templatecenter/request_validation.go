@@ -291,7 +291,11 @@ func validateSnapshotName(name string) error {
 }
 
 func validateTemplateCubeNetworkConfig(cfg *types.CubeNetworkConfig) error {
-	if cfg == nil || !hasDomainAllowOutTarget(cfg.AllowOut) {
+	if cfg == nil {
+		return nil
+	}
+	needsDenyAll := hasDomainAllowOutTarget(cfg.AllowOut) || len(cfg.Rules) > 0
+	if !needsDenyAll {
 		return nil
 	}
 	if cfg.AllowInternetAccess != nil && !*cfg.AllowInternetAccess {
@@ -299,6 +303,9 @@ func validateTemplateCubeNetworkConfig(cfg *types.CubeNetworkConfig) error {
 	}
 	if hasDenyAllIPv4Target(cfg.DenyOut) {
 		return nil
+	}
+	if len(cfg.Rules) > 0 && !hasDomainAllowOutTarget(cfg.AllowOut) {
+		return errors.New("when specifying network.rules, you must disable public outbound traffic or include '0.0.0.0/0' in deny_out to block all other traffic")
 	}
 	return errors.New("when specifying allowed domains in allow_out, you must disable public outbound traffic or include '0.0.0.0/0' in deny_out to block all other traffic")
 }

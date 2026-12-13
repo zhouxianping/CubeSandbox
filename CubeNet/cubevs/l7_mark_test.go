@@ -90,28 +90,34 @@ func TestL7MarkStampedMatchesConfiguredValue(t *testing.T) {
 
 // TestResolveL7Marks covers the defaults-and-validation helper used by
 // rewriteConstants: zero fields get shipped defaults, overrides are honored,
-// and invalid combinations (http==https, bits outside the mask) are rejected.
+// and invalid combinations (duplicate marks, bits outside the mask) are rejected.
 func TestResolveL7Marks(t *testing.T) {
-	h, s, m, err := resolveL7Marks(Params{})
+	h, s, tls, m, err := resolveL7Marks(Params{})
 	if err != nil {
 		t.Fatalf("defaults: %v", err)
 	}
-	if h != defaultL7MarkHTTP || s != defaultL7MarkHTTPS || m != defaultL7MarkMask {
-		t.Fatalf("defaults: got http=%#x https=%#x mask=%#x", h, s, m)
+	if h != defaultL7MarkHTTP || s != defaultL7MarkHTTPS || tls != defaultL7MarkTLS || m != defaultL7MarkMask {
+		t.Fatalf("defaults: got http=%#x https=%#x tls=%#x mask=%#x", h, s, tls, m)
 	}
 
-	h, s, m, err = resolveL7Marks(Params{L7MarkHTTP: 0xAB010000, L7MarkHTTPS: 0xAB020000})
+	h, s, tls, m, err = resolveL7Marks(Params{L7MarkHTTP: 0xAB010000, L7MarkHTTPS: 0xAB020000, L7MarkTLS: 0xAB030000})
 	if err != nil {
 		t.Fatalf("override: %v", err)
 	}
-	if h != 0xAB010000 || s != 0xAB020000 || m != defaultL7MarkMask {
-		t.Fatalf("override: got http=%#x https=%#x mask=%#x", h, s, m)
+	if h != 0xAB010000 || s != 0xAB020000 || tls != 0xAB030000 || m != defaultL7MarkMask {
+		t.Fatalf("override: got http=%#x https=%#x tls=%#x mask=%#x", h, s, tls, m)
 	}
 
-	if _, _, _, err := resolveL7Marks(Params{L7MarkHTTP: 0xAB010000, L7MarkHTTPS: 0xAB010000}); err == nil {
+	if _, _, _, _, err := resolveL7Marks(Params{L7MarkHTTP: 0xAB010000, L7MarkHTTPS: 0xAB010000}); err == nil {
 		t.Fatal("http==https was not rejected")
 	}
-	if _, _, _, err := resolveL7Marks(Params{L7MarkHTTP: 0xAB010001}); err == nil {
+	if _, _, _, _, err := resolveL7Marks(Params{L7MarkHTTPS: 0xAB020000, L7MarkTLS: 0xAB020000}); err == nil {
+		t.Fatal("https==tls was not rejected")
+	}
+	if _, _, _, _, err := resolveL7Marks(Params{L7MarkHTTP: 0xAB010001}); err == nil {
 		t.Fatal("mark with bits outside the mask was not rejected")
+	}
+	if _, _, _, _, err := resolveL7Marks(Params{L7MarkTLS: 0xAB030001}); err == nil {
+		t.Fatal("tls mark with bits outside the mask was not rejected")
 	}
 }

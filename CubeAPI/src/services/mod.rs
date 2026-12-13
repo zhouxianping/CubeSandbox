@@ -47,23 +47,40 @@ impl From<&QosConfig> for CubeQosConfig {
 }
 
 const DENY_ALL_IPV4_CIDR: &str = "0.0.0.0/0";
+const MAX_L7_STEER_PORTS_PER_SANDBOX: usize = 8;
 const ALLOW_OUT_DOMAIN_REQUIRES_DENY_ALL: &str =
     "When specifying allowed domains in allow_out, you must disable public outbound traffic or include '0.0.0.0/0' in deny_out to block all other traffic.";
+const RULES_REQUIRE_DENY_ALL: &str =
+    "When specifying network.rules, you must disable public outbound traffic or include '0.0.0.0/0' in deny_out to block all other traffic.";
 
 /// Validates allow_out / deny_out targets before they reach CubeMaster:
-/// port-scoped allow_out entries must be well formed, deny_out takes no
-/// port-scoped entries, and allow_out domains (port-scoped ones included)
-/// require deny-all.
+/// port-scoped allow_out entries must be well formed (`<ip>:<port>:tcp|udp`,
+/// `<ip>:icmp`, or `<domain>:<port>:http|https|tls`), deny_out takes no
+/// port-scoped entries, allow_out domains require deny-all, and domain
+/// steering ports must have a single scheme per port and <= 8 ports.
 pub(crate) fn validate_network_targets(
     allow_out: &[String],
     deny_out: &[String],
     default_deny_all: bool,
 ) -> AppResult<()> {
-    for target in allow_out {
-        let target = target.trim();
+    let mut port_schemes = std::collections::BTreeMap::<u16, &'static str>::new();
+    for raw in allow_out {
+        let target = raw.trim();
         if is_port_scoped_target(target) {
-            parse_port_scoped_target(target).map_err(AppError::BadRequest)?;
+            let parsed = parse_port_scoped_target(target).map_err(AppError::BadRequest)?;
+            if let PortScopedKind::DomainL7 { port, scheme } = parsed.kind {
+                insert_steer_port(&mut port_schemes, port, scheme, &format!("allow_out '{target}'"))?;
+            }
+        } else if is_plain_domain_target(target) {
+            insert_steer_port(&mut port_schemes, 80, "http", &format!("allow_out '{target}'"))?;
+            insert_steer_port(&mut port_schemes, 443, "https", &format!("allow_out '{target}'"))?;
         }
+    }
+    if port_schemes.len() > MAX_L7_STEER_PORTS_PER_SANDBOX {
+        return Err(AppError::BadRequest(format!(
+            "sandbox L7 steered ports exceed maximum {MAX_L7_STEER_PORTS_PER_SANDBOX}: got {}",
+            port_schemes.len()
+        )));
     }
     if let Some(target) = deny_out
         .iter()
@@ -75,6 +92,42 @@ pub(crate) fn validate_network_targets(
         )));
     }
     validate_allow_out_domains_require_deny_all(allow_out, deny_out, default_deny_all)
+}
+
+pub(crate) fn insert_steer_port(
+    port_schemes: &mut std::collections::BTreeMap<u16, &'static str>,
+    port: u16,
+    scheme: &'static str,
+    source: &str,
+) -> AppResult<()> {
+    if let Some(&existing) = port_schemes.get(&port) {
+        if existing != scheme {
+            return Err(AppError::BadRequest(format!(
+                "{source}: conflicting L7 schemes on port {port} ('{existing}' vs '{scheme}')"
+            )));
+        }
+    } else {
+        port_schemes.insert(port, scheme);
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_rules_require_deny_all(
+    deny_out: &[String],
+    default_deny_all: bool,
+    has_rules: bool,
+) -> AppResult<()> {
+    if !has_rules {
+        return Ok(());
+    }
+    if default_deny_all
+        || deny_out
+            .iter()
+            .any(|target| target.trim() == DENY_ALL_IPV4_CIDR)
+    {
+        return Ok(());
+    }
+    Err(AppError::BadRequest(RULES_REQUIRE_DENY_ALL.to_string()))
 }
 
 fn validate_allow_out_domains_require_deny_all(
@@ -100,61 +153,41 @@ fn validate_allow_out_domains_require_deny_all(
     ))
 }
 
-/// Whether an allow_out entry uses the port-scoped syntax
-/// ("<host>:<port>:tcp|udp", "<host>:icmp"). IPv6 literals and CIDRs also
-/// contain ':' but are not port-scoped.
+/// Whether an allow_out entry uses colon port syntax. IPv6 literals and CIDRs
+/// also contain ':' but are not port-scoped.
 fn is_port_scoped_target(target: &str) -> bool {
     let addr = target.split('/').next().unwrap_or(target);
     target.contains(':') && addr.parse::<std::net::Ipv6Addr>().is_err()
 }
 
-/// One parsed port-scoped allow_out entry. `port` is 0 for ICMP.
-#[derive(Debug, PartialEq, Eq)]
-struct PortScopedTarget<'a> {
-    host: &'a str,
-    port: u16,
-    tcp: bool,
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) enum PortScopedKind {
+    IpTcp(u16),
+    IpUdp(u16),
+    IpIcmp,
+    DomainL7 { port: u16, scheme: &'static str },
 }
 
-/// Parses a port-scoped allow_out entry, mirroring CubeNet's
-/// parsePortScopedTarget: a port requires tcp or udp, icmp takes no port, and
-/// the host is a single IPv4 address or a domain (no CIDR).
-fn parse_port_scoped_target(target: &str) -> Result<PortScopedTarget<'_>, String> {
+/// One parsed port-scoped allow_out entry.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PortScopedTarget<'a> {
+    pub host: &'a str,
+    pub kind: PortScopedKind,
+}
+
+/// Parses a port-scoped allow_out entry:
+///   - IP targets: `<ip>[/32]:<port>:tcp|udp` or `<ip>[/32]:icmp`
+///   - Domain targets: `<domain>:<port>:http|https|tls`
+pub(crate) fn parse_port_scoped_target(target: &str) -> Result<PortScopedTarget<'_>, String> {
     let parts: Vec<&str> = target.split(':').collect();
-    let (port, tcp) = match parts.as_slice() {
-        [_, proto] if proto.eq_ignore_ascii_case("icmp") => (0, false),
-        [_, port, proto] => {
-            if proto.eq_ignore_ascii_case("icmp") {
-                return Err(format!(
-                    "invalid allow_out target '{target}': icmp takes no port, use <host>:icmp"
-                ));
-            }
-            if !proto.eq_ignore_ascii_case("tcp") && !proto.eq_ignore_ascii_case("udp") {
-                return Err(format!(
-                    "invalid allow_out target '{target}': protocol must be tcp or udp"
-                ));
-            }
-            if !is_canonical_port(port) {
-                return Err(format!(
-                    "invalid allow_out target '{target}': port must be a decimal number in 1-65535"
-                ));
-            }
-            (
-                port.parse::<u16>().unwrap_or_default(),
-                proto.eq_ignore_ascii_case("tcp"),
-            )
-        }
-        _ => {
-            return Err(format!(
-                "invalid allow_out target '{target}': want <host>:<port>:tcp, <host>:<port>:udp or <host>:icmp"
-            ))
-        }
-    };
+    if parts.len() != 2 && parts.len() != 3 {
+        return Err(format!(
+            "invalid allow_out target '{target}': want <ip>:<port>:tcp|udp, <ip>:icmp, or <domain>:<port>:http|https|tls"
+        ));
+    }
 
     let mut host = parts[0];
     if let Some((addr, prefix)) = host.split_once('/') {
-        // "<ip>/32" names the same single address; anything wider cannot carry
-        // a port.
         if prefix != "32" || addr.parse::<std::net::Ipv4Addr>().is_err() {
             return Err(format!(
                 "invalid allow_out target '{target}': a port-scoped target must be a single IPv4 address (optionally /32) or a domain, not a CIDR"
@@ -165,62 +198,206 @@ fn parse_port_scoped_target(target: &str) -> Result<PortScopedTarget<'_>, String
     if host.is_empty() {
         return Err(format!("invalid allow_out target '{target}': empty host"));
     }
-    match host.parse::<std::net::IpAddr>() {
-        Ok(ip) if ip.is_ipv4() => return Ok(PortScopedTarget { host, port, tcp }),
+
+    let is_ip = match host.parse::<std::net::IpAddr>() {
+        Ok(ip) if ip.is_ipv4() => true,
         Ok(_) => return Err(format!("unsupported allow_out IP target: {target}")),
-        Err(_) => {}
+        Err(_) => {
+            if is_dotted_decimal_like_target(host) {
+                return Err(format!("unsupported allow_out IP target: {target}"));
+            }
+            if !is_plain_domain_target(host) {
+                return Err(format!("invalid allow_out domain target: {target}"));
+            }
+            false
+        }
+    };
+
+    if is_ip {
+        let kind = match parts.as_slice() {
+            [_, proto] if proto.eq_ignore_ascii_case("icmp") => PortScopedKind::IpIcmp,
+            [_, port, proto] => {
+                if proto.eq_ignore_ascii_case("icmp") {
+                    return Err(format!(
+                        "invalid allow_out target '{target}': icmp takes no port, use <ip>:icmp"
+                    ));
+                }
+                if !proto.eq_ignore_ascii_case("tcp") && !proto.eq_ignore_ascii_case("udp") {
+                    return Err(format!(
+                        "invalid allow_out target '{target}': IP port-scoped protocol must be tcp or udp"
+                    ));
+                }
+                if !is_canonical_port(port) {
+                    return Err(format!(
+                        "invalid allow_out target '{target}': port must be a decimal number in 1-65535"
+                    ));
+                }
+                let p = port.parse::<u16>().unwrap_or_default();
+                if proto.eq_ignore_ascii_case("tcp") {
+                    PortScopedKind::IpTcp(p)
+                } else {
+                    PortScopedKind::IpUdp(p)
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "invalid allow_out target '{target}': want <ip>:<port>:tcp, <ip>:<port>:udp or <ip>:icmp"
+                ));
+            }
+        };
+        return Ok(PortScopedTarget { host, kind });
     }
-    if is_dotted_decimal_like_target(host) {
-        return Err(format!("unsupported allow_out IP target: {target}"));
+
+    // Domain target: must be `<domain>:<port>:http|https|tls`.
+    let [_, port, proto] = parts.as_slice() else {
+        return Err(format!(
+            "invalid allow_out target '{target}': domain port-scoped targets must be <domain>:<port>:http|https|tls"
+        ));
+    };
+    if !is_canonical_port(port) {
+        return Err(format!(
+            "invalid allow_out target '{target}': port must be a decimal number in 1-65535"
+        ));
     }
-    if !is_plain_domain_target(host) {
-        return Err(format!("invalid allow_out domain target: {target}"));
-    }
-    Ok(PortScopedTarget { host, port, tcp })
+    let scheme: &'static str = if proto.eq_ignore_ascii_case("http") {
+        "http"
+    } else if proto.eq_ignore_ascii_case("https") {
+        "https"
+    } else if proto.eq_ignore_ascii_case("tls") {
+        "tls"
+    } else {
+        return Err(format!(
+            "invalid allow_out target '{target}': domain port-scoped protocol must be http, https or tls"
+        ));
+    };
+    let p = port.parse::<u16>().unwrap_or_default();
+    Ok(PortScopedTarget {
+        host,
+        kind: PortScopedKind::DomainL7 { port: p, scheme },
+    })
 }
 
-/// One (host, port) an L7 rule intercepts, with the index of the rule that
-/// asked for it. `host` is normalized like CubeVS keys it: a canonical IPv4
-/// address or a lowercased domain without a trailing dot.
+/// Reports whether two normalized domain patterns (exact, `*.base`, or `*`)
+/// can match a common hostname.
+pub(crate) fn domains_intersect(raw_a: &str, raw_b: &str) -> bool {
+    let a = raw_a.trim().trim_end_matches('.').to_ascii_lowercase();
+    let b = raw_b.trim().trim_end_matches('.').to_ascii_lowercase();
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == "*" || b == "*" {
+        return true;
+    }
+    match (a.strip_prefix("*."), b.strip_prefix("*.")) {
+        (None, None) => a == b,
+        (Some(base_a), None) => {
+            b.len() > base_a.len() + 1 && b.ends_with(base_a) && b.as_bytes()[b.len() - base_a.len() - 1] == b'.'
+        }
+        (None, Some(base_b)) => {
+            a.len() > base_b.len() + 1 && a.ends_with(base_b) && a.as_bytes()[a.len() - base_b.len() - 1] == b'.'
+        }
+        (Some(base_a), Some(base_b)) => {
+            base_a == base_b
+                || (base_a.len() > base_b.len() + 1
+                    && base_a.ends_with(base_b)
+                    && base_a.as_bytes()[base_a.len() - base_b.len() - 1] == b'.')
+                || (base_b.len() > base_a.len() + 1
+                    && base_b.ends_with(base_a)
+                    && base_b.as_bytes()[base_b.len() - base_a.len() - 1] == b'.')
+        }
+    }
+}
+
+/// One (host, port, scheme) an L7 rule intercepts, with the index of the rule
+/// that asked for it. `host` is either `"*"` (catch-all / hostless), a
+/// canonical IPv4 address, or a lowercased domain/wildcard without trailing dot.
 pub(crate) struct L7RulePort {
     pub host: String,
     pub port: u16,
+    pub scheme: &'static str,
     pub rule_index: usize,
 }
 
-/// Rejects a tcp port-scoped allow_out entry on the same host and port as an
-/// L7 rule. Both would install the same (ip, port, TCP) datapath key, and the
-/// passthrough would bypass CubeEgress. CubeNet enforces the same rule; this
-/// reports it as a 400 before the request reaches a node.
+/// Validates:
+///  1. IP `<ip>:<port>:tcp` allow_out conflicts with an IP L7 rule on the same `(ip, port)`.
+///  2. Option A (400 mutex): `allow_out` domain (bare `{80, 443}` or port-scoped)
+///     overlaps with `network.rules[i]` on the same port with intersecting domains.
+///  3. Per-sandbox single-scheme-per-port uniqueness and <= 8 steered ports across
+///     `allow_out` domains + `network.rules`.
 pub(crate) fn validate_port_scoped_l7_conflicts(
     allow_out: &[String],
     l7_ports: &[L7RulePort],
 ) -> AppResult<()> {
-    if l7_ports.is_empty() {
-        return Ok(());
-    }
+    let mut port_schemes = std::collections::BTreeMap::<u16, &'static str>::new();
+    let mut allow_domains: Vec<(&str, String, Vec<(u16, &'static str)>)> = Vec::new();
+
     for raw in allow_out {
         let target = raw.trim();
-        if !is_port_scoped_target(target) {
-            continue;
+        if is_port_scoped_target(target) {
+            let Ok(t) = parse_port_scoped_target(target) else {
+                continue;
+            };
+            match t.kind {
+                PortScopedKind::IpTcp(port) => {
+                    let host = normalize_port_scoped_host(t.host);
+                    if let Some(l7) = l7_ports
+                        .iter()
+                        .find(|l7| l7.port == port && l7.host == host)
+                    {
+                        return Err(AppError::BadRequest(format!(
+                            "allow_out entry '{target}' conflicts with network.rules[{}] on {}:{}: \
+                             a tcp passthrough on an L7 rule's host and port would bypass the egress proxy",
+                            l7.rule_index, l7.host, l7.port
+                        )));
+                    }
+                }
+                PortScopedKind::DomainL7 { port, scheme } => {
+                    insert_steer_port(&mut port_schemes, port, scheme, &format!("allow_out '{target}'"))?;
+                    allow_domains.push((
+                        target,
+                        normalize_port_scoped_host(t.host),
+                        vec![(port, scheme)],
+                    ));
+                }
+                PortScopedKind::IpUdp(_) | PortScopedKind::IpIcmp => {}
+            }
+        } else if is_plain_domain_target(target) {
+            insert_steer_port(&mut port_schemes, 80, "http", &format!("allow_out '{target}'"))?;
+            insert_steer_port(&mut port_schemes, 443, "https", &format!("allow_out '{target}'"))?;
+            allow_domains.push((
+                target,
+                normalize_port_scoped_host(target),
+                vec![(80, "http"), (443, "https")],
+            ));
         }
-        let Ok(t) = parse_port_scoped_target(target) else {
-            continue;
-        };
-        if !t.tcp {
-            continue;
+    }
+
+    for l7 in l7_ports {
+        insert_steer_port(
+            &mut port_schemes,
+            l7.port,
+            l7.scheme,
+            &format!("network.rules[{}]", l7.rule_index),
+        )?;
+        // Check Option A overlap against every allow_out domain entry on the same port.
+        if l7.host.parse::<std::net::Ipv4Addr>().is_err() {
+            for (raw_allow, allow_dom, ports) in &allow_domains {
+                if ports.iter().any(|(p, _)| *p == l7.port) && domains_intersect(allow_dom, &l7.host) {
+                    return Err(AppError::BadRequest(format!(
+                        "allow_out domain '{raw_allow}' overlaps with network.rules[{}] ('{}') on port {}: \
+                         configure all rules for this domain and port in network.rules",
+                        l7.rule_index, l7.host, l7.port
+                    )));
+                }
+            }
         }
-        let host = normalize_port_scoped_host(t.host);
-        if let Some(l7) = l7_ports
-            .iter()
-            .find(|l7| l7.port == t.port && l7.host == host)
-        {
-            return Err(AppError::BadRequest(format!(
-                "allow_out entry '{target}' conflicts with network.rules[{}] on {}:{}: \
-                 a tcp passthrough on an L7 rule's host and port would bypass the egress proxy",
-                l7.rule_index, l7.host, l7.port
-            )));
-        }
+    }
+
+    if port_schemes.len() > MAX_L7_STEER_PORTS_PER_SANDBOX {
+        return Err(AppError::BadRequest(format!(
+            "sandbox L7 steered ports exceed maximum {MAX_L7_STEER_PORTS_PER_SANDBOX}: got {}",
+            port_schemes.len()
+        )));
     }
     Ok(())
 }
@@ -412,9 +589,9 @@ mod port_scoped_target_tests {
             ("203.0.113.10:993:tcp", "203.0.113.10"),
             ("8.8.8.8:53:UDP", "8.8.8.8"),
             ("8.8.8.8:icmp", "8.8.8.8"),
-            ("imap.qq.com:993:tcp", "imap.qq.com"),
-            ("IMAP.QQ.com.:65535:tcp", "IMAP.QQ.com."),
-            ("*.qq.com:465:tcp", "*.qq.com"),
+            ("api.example.com:8080:http", "api.example.com"),
+            ("API.Example.com.:8443:HTTPS", "API.Example.com."),
+            ("*.example.com:9443:tls", "*.example.com"),
             ("10.0.0.56/32:3000:tcp", "10.0.0.56"),
             ("10.0.0.56/32:icmp", "10.0.0.56"),
         ] {
@@ -441,6 +618,7 @@ mod port_scoped_target_tests {
             "1.2.3.4:993:icmp",
             "1.2.3.4:icmp:8",
             "1.2.3.4:993:sctp",
+            "1.2.3.4:443:https",
             "1.2.3.4:993:tcp:x",
             "10.0.0.0/24:993:tcp",
             "1.2.3.4/31:993:tcp",
@@ -451,8 +629,11 @@ mod port_scoped_target_tests {
             "1.2.3.4/032:icmp",
             ":993:tcp",
             "999.1.1.1:53:udp",
-            "a b.com:53:udp",
-            "api.*.example.com:53:udp",
+            "a b.com:8443:https",
+            "api.*.example.com:8443:https",
+            "imap.qq.com:993:tcp",
+            "dns.example.com:53:udp",
+            "example.com:icmp",
         ] {
             assert!(
                 parse_port_scoped_target(target).is_err(),
@@ -467,10 +648,11 @@ mod port_scoped_target_tests {
 
     #[test]
     fn port_scoped_domains_require_deny_all() {
-        assert!(is_domain_allow_out_target("imap.qq.com:993:tcp"));
+        assert!(is_domain_allow_out_target("api.example.com:8443:https"));
+        assert!(is_domain_allow_out_target("grpc.example.com:9443:tls"));
         assert!(!is_domain_allow_out_target("203.0.113.10:993:tcp"));
 
-        let domain = strings(&["imap.qq.com:993:tcp"]);
+        let domain = strings(&["api.example.com:8443:https"]);
         let err = validate_network_targets(&domain, &[], false).unwrap_err();
         assert!(err
             .to_string()
@@ -485,6 +667,18 @@ mod port_scoped_target_tests {
             false,
         )
         .expect("IP port rules need no deny-all");
+    }
+
+    #[test]
+    fn domains_intersect_matrix() {
+        assert!(domains_intersect("api.example.com", "API.example.com."));
+        assert!(domains_intersect("*.example.com", "api.example.com"));
+        assert!(domains_intersect("api.example.com", "*.example.com"));
+        assert!(domains_intersect("*.example.com", "*.sub.example.com"));
+        assert!(domains_intersect("*", "api.example.com"));
+        assert!(!domains_intersect("*.example.com", "example.com"));
+        assert!(!domains_intersect("a.example.com", "b.example.com"));
+        assert!(!domains_intersect("*.a.example.com", "*.b.example.com"));
     }
 
     #[test]

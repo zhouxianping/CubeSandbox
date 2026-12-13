@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use super::{
     normalize_l7_rule_target, validate_network_targets, validate_port_scoped_l7_conflicts,
-    L7RulePort,
+    validate_rules_require_deny_all, L7RulePort,
 };
 use crate::{
     constants::{ENVD_VERSION_ANNOTATION, ENVD_VERSION_FALLBACK, TEMPLATE_ALIAS_ANNOTATION},
@@ -2248,8 +2248,13 @@ pub(crate) fn build_cube_network_config(
     validate_network_targets(&allow_out, &deny_out, allow_internet_access == Some(false))?;
 
     if let Some(rs) = network.and_then(|n| n.rules.as_ref()) {
+        validate_rules_require_deny_all(
+            &deny_out,
+            allow_internet_access == Some(false),
+            !rs.is_empty(),
+        )?;
         for (index, rule) in rs.iter().enumerate() {
-            validate_egress_rule_match(&rule.r#match, index)?;
+            validate_egress_rule_match(rule, index)?;
             validate_egress_rule_injects(rule, index)?;
         }
         validate_port_scoped_l7_conflicts(&allow_out, &l7_rule_ports(rs))?;
@@ -2307,38 +2312,49 @@ fn validate_egress_rule_injects(rule: &EgressRule, index: usize) -> AppResult<()
     Ok(())
 }
 
-/// The (host, port) tuples the L7 rules intercept, projected the way Cubelet
-/// hands them to CubeVS: a rule without port and scheme takes the default
-/// {80, 443}, a scheme alone takes that scheme's port, and a catch-all `*`
-/// rule (on either field) is not a per-host target.
+/// The (host, port, scheme) tuples the L7 rules intercept, projected the way
+/// Cubelet hands them to CubeVS & CubeEgress: a rule without port and scheme
+/// takes the default {(80, http), (443, https)}, a scheme alone takes that
+/// scheme's default port, and catch-all (`*`) or hostless rules are represented
+/// with host `"*"`.
 fn l7_rule_ports(rules: &[EgressRule]) -> Vec<L7RulePort> {
     let mut out = Vec::new();
     for (index, rule) in rules.iter().enumerate() {
         let m = &rule.r#match;
-        let is_catch_all = |v: &Option<String>| v.as_deref().is_some_and(|s| s.trim() == "*");
-        if is_catch_all(&m.sni) || is_catch_all(&m.host) {
-            continue;
-        }
-        let scheme = m.scheme.as_deref().map(str::to_ascii_lowercase);
-        let ports: Vec<u16> = match (m.port, scheme.as_deref()) {
-            (Some(port), _) => u16::try_from(port).into_iter().collect(),
-            (None, Some("http")) => vec![80],
-            (None, Some("https")) => vec![443],
-            (None, _) => vec![80, 443],
+        let scheme_str = m.scheme.as_deref().map(|s| s.trim().to_ascii_lowercase());
+        let port_schemes: Vec<(u16, &'static str)> = match (m.port, scheme_str.as_deref()) {
+            (Some(port), Some("http")) => u16::try_from(port).map(|p| (p, "http")).into_iter().collect(),
+            (Some(port), Some("https")) => u16::try_from(port).map(|p| (p, "https")).into_iter().collect(),
+            (Some(port), Some("tls")) => u16::try_from(port).map(|p| (p, "tls")).into_iter().collect(),
+            (Some(port), _) => u16::try_from(port).map(|p| (p, "https")).into_iter().collect(),
+            (None, Some("http")) => vec![(80, "http")],
+            (None, Some("https")) => vec![(443, "https")],
+            (None, _) => vec![(80, "http"), (443, "https")],
         };
-        let hosts = [
-            m.sni
-                .as_deref()
-                .and_then(|s| normalize_l7_rule_target(s, true)),
-            m.host
-                .as_deref()
-                .and_then(|h| normalize_l7_rule_target(h, false)),
-        ];
-        for host in hosts.into_iter().flatten() {
-            for &port in &ports {
+
+        let is_catch_all = |v: &Option<String>| v.as_deref().is_some_and(|s| s.trim() == "*");
+        let mut hosts: Vec<String> = Vec::new();
+        if is_catch_all(&m.sni) || is_catch_all(&m.host) {
+            hosts.push("*".to_string());
+        } else {
+            if let Some(h) = m.sni.as_deref().and_then(|s| normalize_l7_rule_target(s, true)) {
+                hosts.push(h);
+            }
+            if let Some(h) = m.host.as_deref().and_then(|h| normalize_l7_rule_target(h, false)) {
+                if !hosts.contains(&h) {
+                    hosts.push(h);
+                }
+            }
+            if hosts.is_empty() {
+                hosts.push("*".to_string());
+            }
+        }
+        for host in &hosts {
+            for &(port, scheme) in &port_schemes {
                 out.push(L7RulePort {
                     host: host.clone(),
                     port,
+                    scheme,
                     rule_index: index,
                 });
             }
@@ -2347,11 +2363,14 @@ fn l7_rule_ports(rules: &[EgressRule]) -> Vec<L7RulePort> {
     out
 }
 
-/// Validate the port/scheme pair on one egress rule match, mirroring the
-/// SDK client-side contract and the CubeEgress Lua validation: a set port
-/// must be in [1, 65535] and must be paired with a scheme, and a set scheme
-/// must be http or https (case-insensitive — downstream normalizes).
-fn validate_egress_rule_match(rule_match: &EgressRuleMatch, index: usize) -> AppResult<()> {
+/// Validate one egress rule match (and TLS-specific action restrictions),
+/// mirroring the SDK client-side contract and CubeEgress Lua validation:
+/// - `port` must be in `[1, 65535]` and paired with `scheme`
+/// - `scheme` must be `http`, `https`, or `tls` (case-insensitive)
+/// - `scheme == "tls"` requires explicit `port` and forbids `host`, `method`,
+///   `path`, and `action.inject`
+fn validate_egress_rule_match(rule: &EgressRule, index: usize) -> AppResult<()> {
+    let rule_match = &rule.r#match;
     if let Some(port) = rule_match.port {
         if !(1..=65535).contains(&port) {
             return Err(AppError::BadRequest(format!(
@@ -2365,10 +2384,41 @@ fn validate_egress_rule_match(rule_match: &EgressRuleMatch, index: usize) -> App
         }
     }
     if let Some(scheme) = rule_match.scheme.as_deref() {
-        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        let s = scheme.trim();
+        if !s.eq_ignore_ascii_case("http")
+            && !s.eq_ignore_ascii_case("https")
+            && !s.eq_ignore_ascii_case("tls")
+        {
             return Err(AppError::BadRequest(format!(
-                "network.rules[{index}].match.scheme must be 'http' or 'https', got {scheme:?}"
+                "network.rules[{index}].match.scheme must be 'http', 'https', or 'tls', got {scheme:?}"
             )));
+        }
+        if s.eq_ignore_ascii_case("tls") {
+            if rule_match.port.is_none() {
+                return Err(AppError::BadRequest(format!(
+                    "network.rules[{index}]: scheme 'tls' requires match.port to be set"
+                )));
+            }
+            if rule_match.host.as_deref().is_some_and(|v| !v.trim().is_empty()) {
+                return Err(AppError::BadRequest(format!(
+                    "network.rules[{index}]: scheme 'tls' does not support match.host (use match.sni)"
+                )));
+            }
+            if rule_match.method.as_ref().is_some_and(|v| !v.is_empty()) {
+                return Err(AppError::BadRequest(format!(
+                    "network.rules[{index}]: scheme 'tls' does not support match.method"
+                )));
+            }
+            if rule_match.path.as_deref().is_some_and(|v| !v.trim().is_empty()) {
+                return Err(AppError::BadRequest(format!(
+                    "network.rules[{index}]: scheme 'tls' does not support match.path"
+                )));
+            }
+            if rule.action.inject.as_ref().is_some_and(|v| !v.is_empty()) {
+                return Err(AppError::BadRequest(format!(
+                    "network.rules[{index}]: scheme 'tls' does not support action.inject"
+                )));
+            }
         }
     }
     Ok(())
@@ -5018,29 +5068,8 @@ mod tests {
     fn network_context_rejects_port_scoped_tcp_on_l7_host_and_port() {
         let cases = [
             (
-                "api.example.com:443:tcp",
-                l7_rule(Some("api.example.com"), None, None, None),
-            ),
-            (
-                "api.example.com:80:tcp",
-                l7_rule(None, Some("api.example.com"), None, None),
-            ),
-            (
-                "api.example.com:8443:tcp",
-                l7_rule(
-                    None,
-                    Some("API.Example.com.:8443"),
-                    Some("https"),
-                    Some(8443),
-                ),
-            ),
-            (
                 "198.51.100.1:80:tcp",
                 l7_rule(None, Some("198.51.100.1"), Some("http"), None),
-            ),
-            (
-                "*.example.com:443:TCP",
-                l7_rule(Some("*.example.com"), None, Some("https"), None),
             ),
             (
                 "198.51.100.1/32:443:tcp",
@@ -5049,10 +5078,6 @@ mod tests {
             (
                 "198.51.100.1:443:tcp",
                 l7_rule(None, Some("198.51.100.1/32"), None, None),
-            ),
-            (
-                "api.example.com:443:tcp",
-                l7_rule(None, Some("api.example.com:https"), Some("https"), None),
             ),
             (
                 "198.51.100.1:80:tcp",
@@ -5069,40 +5094,119 @@ mod tests {
     }
 
     #[test]
-    fn network_context_accepts_port_scoped_entries_that_do_not_hit_an_l7_port() {
+    fn network_context_rejects_allow_out_domain_rule_overlap_option_a() {
         let cases = [
             (
-                "api.example.com:443:udp",
-                l7_rule(Some("api.example.com"), None, None, None),
-            ),
-            (
-                "api.example.com:22:tcp",
-                l7_rule(Some("api.example.com"), None, None, None),
-            ),
-            (
-                "api.example.com:80:tcp",
+                "api.example.com",
                 l7_rule(Some("api.example.com"), None, Some("https"), None),
             ),
             (
-                "other.example.com:443:tcp",
+                "*.example.com",
+                l7_rule(Some("api.example.com"), None, Some("https"), None),
+            ),
+            (
+                "api.example.com",
+                l7_rule(Some("*.example.com"), None, Some("https"), None),
+            ),
+            (
+                "api.example.com",
+                l7_rule(Some("*"), None, Some("https"), None),
+            ),
+            (
+                "api.example.com:8443:https",
+                l7_rule(Some("api.example.com"), None, Some("https"), Some(8443)),
+            ),
+            (
+                "*.example.com:9443:tls",
+                l7_rule(Some("grpc.example.com"), None, Some("tls"), Some(9443)),
+            ),
+        ];
+        for (target, rule) in cases {
+            let err = network_with(&[target], vec![rule]).unwrap_err();
+            assert!(err.contains("overlaps with network.rules[0]"), "{target}: {err}");
+        }
+    }
+
+    #[test]
+    fn network_context_accepts_disjoint_allow_out_and_rules() {
+        let cases = [
+            (
+                "198.51.100.1:443:udp",
                 l7_rule(Some("api.example.com"), None, None, None),
             ),
             (
-                "api.example.com:443:tcp",
-                l7_rule(Some("*"), None, None, None),
-            ),
-            (
-                "api.example.com:443:tcp",
-                l7_rule(Some("*.example.com"), None, None, None),
-            ),
-            (
-                "api.example.com:icmp",
+                "198.51.100.1:22:tcp",
                 l7_rule(Some("api.example.com"), None, None, None),
+            ),
+            (
+                "198.51.100.1:icmp",
+                l7_rule(Some("api.example.com"), None, None, None),
+            ),
+            (
+                "other.example.com",
+                l7_rule(Some("api.example.com"), None, Some("https"), None),
+            ),
+            (
+                "api.example.com:8080:http",
+                l7_rule(Some("api.example.com"), None, Some("https"), None),
+            ),
+            (
+                "grpc.example.com:9443:tls",
+                l7_rule(Some("api.example.com"), None, Some("https"), None),
             ),
         ];
         for (target, rule) in cases {
             network_with(&[target], vec![rule]).unwrap_or_else(|e| panic!("{target}: {e}"));
         }
+    }
+
+    #[test]
+    fn network_context_rejects_conflicting_schemes_and_port_limit() {
+        let err = network_with(
+            &["a.example.com:8443:https"],
+            vec![l7_rule(Some("b.example.com"), None, Some("tls"), Some(8443))],
+        )
+        .unwrap_err();
+        assert!(err.contains("conflicting L7 schemes on port 8443"), "{err}");
+
+        let allow_out = [
+            "a.example.com:8001:http",
+            "a.example.com:8002:http",
+            "a.example.com:8003:http",
+            "a.example.com:8004:http",
+            "a.example.com:8005:http",
+            "a.example.com:8006:http",
+            "a.example.com:8007:http",
+            "a.example.com:8008:http",
+            "a.example.com:8009:http",
+        ];
+        let err = network_with(&allow_out, vec![]).unwrap_err();
+        assert!(err.contains("exceed maximum 8"), "{err}");
+    }
+
+    #[test]
+    fn network_context_rejects_rules_without_deny_all() {
+        let err = build_cube_network_config(
+            None,
+            Some(&SandboxNetworkConfig {
+                allow_public_traffic: None,
+                allow_out: None,
+                deny_out: None,
+                mask_request_host: None,
+                rules: Some(vec![l7_rule(
+                    Some("api.example.com"),
+                    None,
+                    Some("https"),
+                    None,
+                )]),
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("When specifying network.rules, you must disable public outbound traffic"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -5165,7 +5269,7 @@ mod tests {
     #[test]
     fn network_context_forwards_egress_rules() {
         let context = build_cube_network_config(
-            None,
+            Some(false),
             Some(&SandboxNetworkConfig {
                 allow_public_traffic: None,
                 allow_out: None,
@@ -5214,7 +5318,7 @@ mod tests {
     #[test]
     fn network_rules_serialize_to_camel_case_wire() {
         let context = build_cube_network_config(
-            None,
+            Some(false),
             Some(&SandboxNetworkConfig {
                 allow_public_traffic: None,
                 allow_out: None,
@@ -5252,7 +5356,7 @@ mod tests {
         SandboxNetworkConfig {
             allow_public_traffic: None,
             allow_out: None,
-            deny_out: None,
+            deny_out: Some(vec!["0.0.0.0/0".to_string()]),
             mask_request_host: None,
             rules: Some(vec![EgressRule {
                 name: "r1".to_string(),
@@ -5360,11 +5464,79 @@ mod tests {
                 ..Default::default()
             })),
         )
-        .expect_err("non-http(s) scheme must be rejected");
+        .expect_err("non-http/https/tls scheme must be rejected");
         assert!(
-            err.to_string().contains("must be 'http' or 'https'"),
+            err.to_string().contains("must be 'http', 'https', or 'tls'"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn egress_match_tls_scheme_validation() {
+        // Valid TLS passthrough rule.
+        build_cube_network_config(
+            None,
+            Some(&network_with_match(EgressRuleMatch {
+                sni: Some("grpc.example.com".to_string()),
+                scheme: Some("tls".to_string()),
+                port: Some(9443),
+                ..Default::default()
+            })),
+        )
+        .expect("valid tls rule");
+
+        // Missing port rejected.
+        let err = build_cube_network_config(
+            None,
+            Some(&network_with_match(EgressRuleMatch {
+                sni: Some("grpc.example.com".to_string()),
+                scheme: Some("tls".to_string()),
+                ..Default::default()
+            })),
+        )
+        .expect_err("tls without port must be rejected");
+        assert!(err.to_string().contains("requires match.port"), "{err}");
+
+        // HTTP-only fields rejected.
+        for bad in [
+            EgressRuleMatch {
+                scheme: Some("tls".to_string()),
+                port: Some(9443),
+                host: Some("grpc.example.com".to_string()),
+                ..Default::default()
+            },
+            EgressRuleMatch {
+                scheme: Some("tls".to_string()),
+                port: Some(9443),
+                method: Some(vec!["GET".to_string()]),
+                ..Default::default()
+            },
+            EgressRuleMatch {
+                scheme: Some("tls".to_string()),
+                port: Some(9443),
+                path: Some("/v1".to_string()),
+                ..Default::default()
+            },
+        ] {
+            build_cube_network_config(None, Some(&network_with_match(bad)))
+                .expect_err("tls with HTTP match fields must be rejected");
+        }
+
+        // Inject rejected for tls.
+        let mut with_inject = network_with_match(EgressRuleMatch {
+            sni: Some("grpc.example.com".to_string()),
+            scheme: Some("tls".to_string()),
+            port: Some(9443),
+            ..Default::default()
+        });
+        with_inject.rules.as_mut().unwrap()[0].action.inject = Some(vec![EgressRuleInject {
+            header: "Authorization".to_string(),
+            secret: "sek".to_string(),
+            format: None,
+        }]);
+        let err = build_cube_network_config(None, Some(&with_inject))
+            .expect_err("tls with inject must be rejected");
+        assert!(err.to_string().contains("action.inject"), "{err}");
     }
 
     #[test]
@@ -5393,7 +5565,7 @@ mod tests {
         SandboxNetworkConfig {
             allow_public_traffic: None,
             allow_out: None,
-            deny_out: None,
+            deny_out: Some(vec!["0.0.0.0/0".to_string()]),
             mask_request_host: None,
             rules: Some(vec![EgressRule {
                 name: "r1".to_string(),

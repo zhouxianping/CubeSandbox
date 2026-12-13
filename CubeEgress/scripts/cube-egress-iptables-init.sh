@@ -71,33 +71,38 @@ SANDBOX_NETWORK_CIDR="${CUBE_SANDBOX_NETWORK_CIDR:-192.168.0.0/18}"
 TPROXY_ON_IP="$(sandbox_gateway_ip_from_cidr "${SANDBOX_NETWORK_CIDR}")"  # cube-dev IP
 TPROXY_PORT_HTTP=8080
 TPROXY_PORT_HTTPS=8443
+TPROXY_PORT_TLS=8444
 # skb->mark values written by the mvmtap L7 proxy path (the cube_l7_mark_http /
-# cube_l7_mark_https / cube_l7_mark_mask globals in CubeNet/src/cubevs.h). Only
-# the high 16 bits are cube-owned; the mask lets users co-exist with other
-# host-level fwmark schemes on the low 16 bits.
+# cube_l7_mark_https / cube_l7_mark_tls / cube_l7_mark_mask globals in
+# CubeNet/src/cubevs.h). Only the high 16 bits are cube-owned; the mask lets
+# users co-exist with other host-level fwmark schemes on the low 16 bits.
 #
 # Defaults match the shipped values; a deployment may override them via
 # /etc/cubeegress/l7-marks.conf so these rules and the dataplane (which reads
 # the same file into its eBPF globals) stay in lock-step.
 CUBE_L7_MARK_HTTP=0xCE010000
 CUBE_L7_MARK_HTTPS=0xCE020000
+CUBE_L7_MARK_TLS=0xCE030000
 CUBE_L7_MARK_MASK=0xFFFF0000
 if [ -f /etc/cubeegress/l7-marks.conf ]; then
     # shellcheck disable=SC1091
     . /etc/cubeegress/l7-marks.conf
 fi
-# Validate the (possibly overridden) marks: http must differ from https, and
-# both may only set bits inside the mask. Compare arithmetically (not as
-# strings) so the same value in different notations — 0xCE010000 vs
-# 0xce010000 vs 3456172032 — is still rejected, matching the uint32
-# comparison in cubevs.resolveL7Marks.
+# Validate the (possibly overridden) marks: http, https, and tls must be
+# pairwise distinct, and all three may only set bits inside the mask. Compare
+# arithmetically (not as strings) so the same value in different notations —
+# 0xCE010000 vs 0xce010000 vs 3456172032 — is still rejected, matching the
+# uint32 comparison in cubevs.resolveL7Marks.
 validate_l7_marks() {
-    if (( CUBE_L7_MARK_HTTP == CUBE_L7_MARK_HTTPS )); then
-        echo "cube-egress-iptables-init: CUBE_L7_MARK_HTTP (${CUBE_L7_MARK_HTTP}) must differ from CUBE_L7_MARK_HTTPS" >&2
+    if (( CUBE_L7_MARK_HTTP == CUBE_L7_MARK_HTTPS )) || \
+       (( CUBE_L7_MARK_HTTP == CUBE_L7_MARK_TLS )) || \
+       (( CUBE_L7_MARK_HTTPS == CUBE_L7_MARK_TLS )); then
+        echo "cube-egress-iptables-init: CUBE_L7_MARK_HTTP (${CUBE_L7_MARK_HTTP}), CUBE_L7_MARK_HTTPS (${CUBE_L7_MARK_HTTPS}), and CUBE_L7_MARK_TLS (${CUBE_L7_MARK_TLS}) must be distinct" >&2
         exit 1
     fi
     if [ $(( CUBE_L7_MARK_HTTP & ~CUBE_L7_MARK_MASK )) -ne 0 ] || \
-       [ $(( CUBE_L7_MARK_HTTPS & ~CUBE_L7_MARK_MASK )) -ne 0 ]; then
+       [ $(( CUBE_L7_MARK_HTTPS & ~CUBE_L7_MARK_MASK )) -ne 0 ] || \
+       [ $(( CUBE_L7_MARK_TLS & ~CUBE_L7_MARK_MASK )) -ne 0 ]; then
         echo "cube-egress-iptables-init: L7 marks must set bits only within CUBE_L7_MARK_MASK (${CUBE_L7_MARK_MASK})" >&2
         exit 1
     fi
@@ -148,10 +153,16 @@ install_chain() {
         -m mark --mark "${CUBE_L7_MARK_HTTPS}/${CUBE_L7_MARK_MASK}" \
         -j TPROXY --on-ip "${TPROXY_ON_IP}" --on-port "${TPROXY_PORT_HTTPS}"
 
+    # TLS: mvmtap stamps CUBE_L7_MARK_TLS → steer to nginx stream TLS listener.
+    iptables -t mangle -A "${scratch}" \
+        -i "${INGRESS_IFACE}" -p tcp \
+        -m mark --mark "${CUBE_L7_MARK_TLS}/${CUBE_L7_MARK_MASK}" \
+        -j TPROXY --on-ip "${TPROXY_ON_IP}" --on-port "${TPROXY_PORT_TLS}"
+
     iptables -t mangle -A "${scratch}" -j RETURN
 
-    # Post-condition: both steering rules must exist before the swap, else a
-    # silently dropped rule would fail open for that scheme.
+    # Post-condition: all three steering rules must exist before the swap, else
+    # a silently dropped rule would fail open for that scheme.
     iptables -t mangle -C "${scratch}" \
         -i "${INGRESS_IFACE}" -p tcp \
         -m mark --mark "${CUBE_L7_MARK_HTTP}/${CUBE_L7_MARK_MASK}" \
@@ -162,6 +173,11 @@ install_chain() {
         -m mark --mark "${CUBE_L7_MARK_HTTPS}/${CUBE_L7_MARK_MASK}" \
         -j TPROXY --on-ip "${TPROXY_ON_IP}" --on-port "${TPROXY_PORT_HTTPS}" \
         || fatal "HTTPS TPROXY rule missing from ${scratch} after build"
+    iptables -t mangle -C "${scratch}" \
+        -i "${INGRESS_IFACE}" -p tcp \
+        -m mark --mark "${CUBE_L7_MARK_TLS}/${CUBE_L7_MARK_MASK}" \
+        -j TPROXY --on-ip "${TPROXY_ON_IP}" --on-port "${TPROXY_PORT_TLS}" \
+        || fatal "TLS TPROXY rule missing from ${scratch} after build"
 
     # Swap: detach the previously-live chain from PREROUTING, drop it, rename
     # the fully-built scratch chain into the live name, then point PREROUTING
@@ -199,7 +215,7 @@ install_routing() {
     # missing, and collapse duplicates left behind by earlier versions of this
     # check. `ip rule del` removes the lowest-preference match first.
     local mark count routes
-    for mark in "${CUBE_L7_MARK_HTTP}" "${CUBE_L7_MARK_HTTPS}"; do
+    for mark in "${CUBE_L7_MARK_HTTP}" "${CUBE_L7_MARK_HTTPS}" "${CUBE_L7_MARK_TLS}"; do
         count="$(count_fwmark_rules "${mark}")" \
             || fatal "ip rule show failed while checking ${mark}"
         if (( count == 0 )); then
@@ -235,7 +251,7 @@ remove_chain() {
 
 remove_routing() {
     local mark count
-    for mark in "${CUBE_L7_MARK_HTTP}" "${CUBE_L7_MARK_HTTPS}"; do
+    for mark in "${CUBE_L7_MARK_HTTP}" "${CUBE_L7_MARK_HTTPS}" "${CUBE_L7_MARK_TLS}"; do
         count="$(count_fwmark_rules "${mark}")" || continue
         while (( count > 0 )); do
             ip rule del fwmark "${mark}/${CUBE_L7_MARK_MASK}" \

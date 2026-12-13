@@ -20,9 +20,9 @@ from cubesandbox._policy import (
         ("203.0.113.10:993:tcp", "203.0.113.10"),
         ("8.8.8.8:53:UDP", "8.8.8.8"),
         ("8.8.8.8:icmp", "8.8.8.8"),
-        ("imap.qq.com:993:tcp", "imap.qq.com"),
-        ("IMAP.QQ.com.:65535:tcp", "IMAP.QQ.com."),
-        ("*.qq.com:465:tcp", "*.qq.com"),
+        ("api.example.com:8080:http", "api.example.com"),
+        ("API.Example.com.:8443:HTTPS", "API.Example.com."),
+        ("*.example.com:9443:tls", "*.example.com"),
         ("10.0.0.56/32:3000:tcp", "10.0.0.56"),
         ("10.0.0.56/32:icmp", "10.0.0.56"),
     ],
@@ -46,6 +46,7 @@ def test_parse_valid_port_scoped_targets(target: str, host: str) -> None:
         "1.2.3.4:993:icmp",
         "1.2.3.4:icmp:8",
         "1.2.3.4:993:sctp",
+        "1.2.3.4:443:https",
         "1.2.3.4:993:tcp:x",
         "10.0.0.0/24:993:tcp",
         "1.2.3.4/31:993:tcp",
@@ -56,8 +57,11 @@ def test_parse_valid_port_scoped_targets(target: str, host: str) -> None:
         "1.2.3.4/032:icmp",
         ":993:tcp",
         "999.1.1.1:53:udp",
-        "a b.com:53:udp",
-        "api.*.example.com:53:udp",
+        "a b.com:8443:https",
+        "api.*.example.com:8443:https",
+        "imap.qq.com:993:tcp",
+        "dns.example.com:53:udp",
+        "example.com:icmp",
     ],
 )
 def test_rejects_invalid_port_scoped_targets(target: str) -> None:
@@ -72,13 +76,14 @@ def test_ipv6_is_not_port_scoped() -> None:
 
 
 def test_port_scoped_domain_requires_deny_all() -> None:
-    assert _is_domain_allow_out_target("imap.qq.com:993:tcp")
+    assert _is_domain_allow_out_target("api.example.com:8443:https")
+    assert _is_domain_allow_out_target("grpc.example.com:9443:tls")
     assert not _is_domain_allow_out_target("203.0.113.10:993:tcp")
     with pytest.raises(ApiError, match="must disable public"):
-        _validate_allow_out_domains_require_deny_all(["imap.qq.com:993:tcp"], None)
-    _validate_allow_out_domains_require_deny_all(["imap.qq.com:993:tcp"], ["0.0.0.0/0"])
+        _validate_allow_out_domains_require_deny_all(["api.example.com:8443:https"], None)
+    _validate_allow_out_domains_require_deny_all(["api.example.com:8443:https"], ["0.0.0.0/0"])
     _validate_allow_out_domains_require_deny_all(
-        ["imap.qq.com:993:tcp"], None, default_deny_all=True
+        ["grpc.example.com:9443:tls"], None, default_deny_all=True
     )
     _validate_allow_out_domains_require_deny_all(["203.0.113.10:993:tcp", "8.8.8.8:icmp"], None)
 

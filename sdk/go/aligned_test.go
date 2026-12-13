@@ -122,7 +122,7 @@ func TestCreateRejectsInvalidRulePortScheme(t *testing.T) {
 		{"port too low", Match{Host: "a.com", Port: 0, Scheme: "https"}, "not-reached"}, // 0 means unset
 		{"port negative", Match{Host: "a.com", Port: -1, Scheme: "https"}, "[1, 65535]"},
 		{"port too high", Match{Host: "a.com", Port: 65536, Scheme: "https"}, "[1, 65535]"},
-		{"unknown scheme", Match{Host: "a.com", Scheme: "gopher"}, "must be 'http' or 'https'"},
+		{"unknown scheme", Match{Host: "a.com", Scheme: "gopher"}, "must be 'http', 'https', or 'tls'"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

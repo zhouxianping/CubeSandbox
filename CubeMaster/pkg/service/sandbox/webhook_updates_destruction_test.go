@@ -243,7 +243,7 @@ func TestNetworkBoundary(t *testing.T) {
 			case "l7-empty":
 				req.CubeNetworkConfig = &types.CubeNetworkConfig{}
 			case "port-scoped":
-				req.CubeNetworkConfig.AllowOut = append(req.CubeNetworkConfig.AllowOut, "203.0.113.10/32:993:tcp", "IMAP.example.com:icmp")
+				req.CubeNetworkConfig.AllowOut = append(req.CubeNetworkConfig.AllowOut, "203.0.113.10/32:993:tcp", "API.example.com:8443:HTTPS")
 			}
 			if scenario == "mixed" || scenario == "l7-only" {
 				if scenario == "l7-only" {
@@ -266,7 +266,7 @@ func TestNetworkBoundary(t *testing.T) {
 			n := data["network_egress"].(map[string]any)
 			if scenario == "port-scoped" {
 				require.Len(t, n, 4)
-				require.Equal(t, []any{"203.0.113.10:993:tcp", "imap.example.com:icmp"}, n["allowed_ports"])
+				require.Equal(t, []any{"203.0.113.10:993:tcp", "api.example.com:8443:https"}, n["allowed_ports"])
 			} else {
 				require.Len(t, n, 3)
 			}

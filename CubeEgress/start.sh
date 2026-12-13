@@ -72,11 +72,14 @@ configure_listen_ip() {
     sed -i -E \
         -e "s/listen [0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:8080 transparent reuseport;/listen ${listen_ip}:8080 transparent reuseport;/" \
         -e "s/listen [0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:8443 ssl transparent reuseport;/listen ${listen_ip}:8443 ssl transparent reuseport;/" \
+        -e "s/listen [0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:8444 transparent reuseport;/listen ${listen_ip}:8444 transparent reuseport;/" \
         "${NGINX_CONF}"
     grep -Fq "listen ${listen_ip}:8080 transparent reuseport;" "${NGINX_CONF}" \
         || fatal "failed to render HTTP listen IP in ${NGINX_CONF}"
     grep -Fq "listen ${listen_ip}:8443 ssl transparent reuseport;" "${NGINX_CONF}" \
         || fatal "failed to render HTTPS listen IP in ${NGINX_CONF}"
+    grep -Fq "listen ${listen_ip}:8444 transparent reuseport;" "${NGINX_CONF}" \
+        || fatal "failed to render TLS stream listen IP in ${NGINX_CONF}"
     log "nginx transparent listen IP: ${listen_ip}"
 }
 
@@ -84,6 +87,7 @@ configure_admin_port() {
     # Loopback admin API for Cubelet policy push. Default 9091 avoids
     # colliding with CubeProxy plaintext gRPC on :9090 (all-in-one).
     local admin_port="${CUBE_EGRESS_ADMIN_PORT:-9091}"
+    local stream_sync_port="${CUBE_EGRESS_STREAM_SYNC_PORT:-9092}"
 
     case "${admin_port}" in
         *[!0-9]*|"")
@@ -93,13 +97,26 @@ configure_admin_port() {
     (( 10#${admin_port} >= 1 && 10#${admin_port} <= 65535 )) \
         || fatal "CUBE_EGRESS_ADMIN_PORT out of range: ${admin_port}"
 
+    case "${stream_sync_port}" in
+        *[!0-9]*|"")
+            fatal "invalid CUBE_EGRESS_STREAM_SYNC_PORT: ${stream_sync_port}"
+            ;;
+    esac
+    (( 10#${stream_sync_port} >= 1 && 10#${stream_sync_port} <= 65535 )) \
+        || fatal "CUBE_EGRESS_STREAM_SYNC_PORT out of range: ${stream_sync_port}"
+    (( 10#${stream_sync_port} != 10#${admin_port} )) \
+        || fatal "CUBE_EGRESS_STREAM_SYNC_PORT (${stream_sync_port}) must differ from CUBE_EGRESS_ADMIN_PORT (${admin_port})"
+
     [[ -f "${NGINX_CONF}" ]] || fatal "nginx config missing: ${NGINX_CONF}"
     sed -i -E \
-        -e "s/listen 127\\.0\\.0\\.1:[0-9]+;/listen 127.0.0.1:${admin_port};/" \
+        -e "s/listen 127\\.0\\.0\\.1:9091;/listen 127.0.0.1:${admin_port};/" \
+        -e "s/listen 127\\.0\\.0\\.1:9092;/listen 127.0.0.1:${stream_sync_port};/" \
         "${NGINX_CONF}"
     grep -Fq "listen 127.0.0.1:${admin_port};" "${NGINX_CONF}" \
         || fatal "failed to render admin listen port in ${NGINX_CONF}"
-    log "nginx admin listen: 127.0.0.1:${admin_port}"
+    grep -Fq "listen 127.0.0.1:${stream_sync_port};" "${NGINX_CONF}" \
+        || fatal "failed to render stream sync listen port in ${NGINX_CONF}"
+    log "nginx admin listen: 127.0.0.1:${admin_port} (stream sync: 127.0.0.1:${stream_sync_port})"
 }
 
 # -------- 0. Must run as root --------

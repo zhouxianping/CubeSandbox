@@ -22,6 +22,7 @@ type CubeEgressAdapter interface {
 	PutPolicy(ctx context.Context, sandboxIP string, sandboxID cubeegress.SandboxID, in *cubeegress.PolicyInput) error
 	DeletePolicy(ctx context.Context, sandboxIP string) error
 	VerifyPolicyAbsent(ctx context.Context, sandboxIP string) error
+	PutGlobalEgress(ctx context.Context, in cubeegress.GlobalEgressInput) error
 }
 
 // newCubeEgressAdapterFromConfig builds the production adapter from Config.
@@ -39,19 +40,14 @@ func newCubeEgressAdapterFromConfig(cfg Config) CubeEgressAdapter {
 }
 
 // toEgressInput maps the runtime CubeNetworkConfig into the cubeegress
-// package's wire-input shape. Returns nil when there are no L7 rules to push —
-// this is the canonical "skip the push" signal that both the per-sandbox push
-// and the bulk dump endpoint share, so they can never disagree about whether a
-// sandbox has an L7 policy.
-//
-// CubeEgress wire types intentionally live below this adapter boundary so the
-// transport client never imports the runtime controller model. The mapping is
-// mechanical and covered by toEgressInputTranslates_test below.
+// package's wire-input shape, combining explicit network.rules with
+// synthesized CubeEgress rules for allow_out domain targets. Returns nil when
+// there are neither explicit rules nor allow_out domain targets.
 func toEgressInput(cfg *CubeNetworkConfig) *cubeegress.PolicyInput {
-	if cfg == nil || len(cfg.Rules) == 0 {
+	if cfg == nil {
 		return nil
 	}
-	rules := make([]cubeegress.RuleInput, 0, len(cfg.Rules))
+	rules := make([]cubeegress.RuleInput, 0, len(cfg.Rules)+len(cfg.AllowOut)*2)
 	for _, r := range cfg.Rules {
 		if r == nil {
 			continue
@@ -62,10 +58,15 @@ func toEgressInput(cfg *CubeNetworkConfig) *cubeegress.PolicyInput {
 			Action: toActionInput(r.Action),
 		})
 	}
+	if synth, err := synthesizeAllowOutDomainRules(cfg.AllowOut); err == nil && len(synth) > 0 {
+		rules = append(rules, synth...)
+	}
 	if len(rules) == 0 {
 		return nil
 	}
-	return &cubeegress.PolicyInput{Rules: rules}
+	return &cubeegress.PolicyInput{
+		Rules: rules,
+	}
 }
 
 // toMatchInput deep-copies the match section into the cubeegress boundary type.
@@ -113,47 +114,30 @@ func toActionInput(a *EgressRuleAction) *cubeegress.ActionInput {
 	return out
 }
 
-// pushEgressForState is the EnsureNetwork side dispatcher. When there are L7
-// rules, transient push failures are retried synchronously before creation is
-// aborted; permanent 4xx errors are returned immediately.
+// pushEgressForState is the EnsureNetwork side dispatcher. When the policy
+// requires CubeEgress (network.rules or allow_out domains), CubeEgress MUST be
+// configured (fail closed) and transient push failures are retried synchronously.
 func (s *NetworkController) pushEgressForState(ctx context.Context, state *managedState) error {
-	if s.cubeEgressAdapter == nil || !s.cubeEgressAdapter.Configured() {
-		return nil
-	}
 	in := toEgressInput(state.CubeNetworkConfig)
 	if in == nil {
 		return nil
+	}
+	if s.cubeEgressAdapter == nil || !s.cubeEgressAdapter.Configured() {
+		return fmt.Errorf("CubeEgress is required for domain or L7 egress policies (sandbox %s) but CubeEgressAdminURL is not configured", state.SandboxID)
 	}
 	return s.putEgressPolicyForCreate(ctx, state, in)
 }
 
 // syncEgressPolicy converges CubeEgress on cfg's rule set for a live sandbox.
-//
-// Whether CubeEgress is involved at all is decided by the rule sets alone:
-//
-//	want != nil                 -> install the new rules
-//	want == nil, installed != nil -> clear the rules the sandbox still has
-//	want == nil, installed == nil -> L7 is not in play; do not touch CubeEgress
-//
-// The third row is why this exists. pushEgressForState can stop at "no rules, no
-// call" because on create nothing is installed yet, but an update must also be
-// able to clear. Deriving that from the rule sets keeps an L3-only sandbox — one
-// that never had L7 rules and still doesn't — independent of CubeEgress instead
-// of failing its policy updates whenever the proxy is unreachable.
-//
-// `installed` comes from the state's own config, which can under-report if an
-// earlier update pushed rules and then failed before persisting. Those leftovers
-// are inert (the datapath was never told to steer at them) and CubeEgress
-// re-seeds from DumpEgressPolicies on its next reload.
 func (s *NetworkController) syncEgressPolicy(ctx context.Context, state *managedState, cfg *CubeNetworkConfig) error {
 	want := toEgressInput(cfg)
 	installed := toEgressInput(state.CubeNetworkConfig)
 	if want == nil && installed == nil {
 		return nil
 	}
-	// L7 is in play, so CubeEgress has to be part of this deployment. An unset
-	// admin URL means it is not (dev mode), which the create and release paths
-	// also treat as a silent no-op.
+	if want != nil && (s.cubeEgressAdapter == nil || !s.cubeEgressAdapter.Configured()) {
+		return fmt.Errorf("CubeEgress is required for domain or L7 egress policies (sandbox %s) but CubeEgressAdminURL is not configured", state.SandboxID)
+	}
 	if s.cubeEgressAdapter == nil || !s.cubeEgressAdapter.Configured() {
 		return nil
 	}
@@ -254,4 +238,24 @@ func (s *NetworkController) DumpEgressPolicies(_ context.Context) (map[string]ma
 		out[st.SandboxIP] = body
 	}
 	return out, nil
+}
+
+// DumpGlobalEgressPolicy returns the last synced node-level global egress
+// policy for GET /v1/policies/dump so CubeEgress bootstrap restores the exact
+// same global_allow_out / global_deny_out policy as CubeVS. Returns nil when
+// global egress policy has not been synced yet.
+func (s *NetworkController) DumpGlobalEgressPolicy(_ context.Context) (*cubeegress.GlobalEgressInput, error) {
+	s.globalEgressSyncMu.Lock()
+	defer s.globalEgressSyncMu.Unlock()
+	if !s.globalEgressLastSynced {
+		return nil, nil
+	}
+	allowOut := make([]string, len(s.globalEgressLastOpts.AllowOut))
+	copy(allowOut, s.globalEgressLastOpts.AllowOut)
+	denyOut := make([]string, len(s.globalEgressLastOpts.DenyOut))
+	copy(denyOut, s.globalEgressLastOpts.DenyOut)
+	return &cubeegress.GlobalEgressInput{
+		AllowOut: allowOut,
+		DenyOut:  denyOut,
+	}, nil
 }

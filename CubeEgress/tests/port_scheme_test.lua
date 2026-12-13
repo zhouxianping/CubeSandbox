@@ -94,11 +94,180 @@ end
 ok = validate(many)
 assert_false(ok, "nine tuples unexpectedly valid")
 
+-- Under port-steered egress, every port within a sandbox must bind to a
+-- single scheme across all hosts (a port can only steer to one listener).
 ok, err = validate({
     rule("host-a", {host = "a.example.com", port = 8443, scheme = "http"}),
     rule("host-b", {host = "b.example.com", port = 8443, scheme = "https"}),
 })
+assert_false(ok, "per-sandbox cross-host port scheme conflict unexpectedly valid")
+assert_true(string.find(err, "conflicts on port 8443", 1, true) ~= nil)
+
+-- Distinct hosts sharing the same (port, scheme) are valid.
+ok, err = validate({
+    rule("host-a", {host = "a.example.com", port = 8443, scheme = "https"}),
+    rule("host-b", {host = "b.example.com", port = 8443, scheme = "https"}),
+})
 assert_true(ok, err)
+
+-- TLS stream rules (e.g. #2442 IMAPS 993 / SMTPS 465) require explicit port
+-- and forbid HTTP-only matchers / credential injection.
+ok, err = validate({
+    rule("imaps", {sni = "imap.qq.com", port = 993, scheme = "tls"}),
+    rule("smtps", {sni = "smtp.qq.com", port = 465, scheme = "tls"}),
+})
+assert_true(ok, "valid tls stream rules rejected: " .. tostring(err))
+
+ok, err = validate({rule("tls-no-port", {sni = "imap.qq.com", scheme = "tls"})})
+assert_false(ok, "tls without explicit port unexpectedly valid")
+assert_true(string.find(err, "tls scheme requires explicit port", 1, true) ~= nil)
+
+ok, err = validate({rule("tls-with-host", {host = "imap.qq.com", port = 993, scheme = "tls"})})
+assert_false(ok, "tls with host unexpectedly valid")
+
+ok, err = validate({rule("tls-with-path", {sni = "imap.qq.com", port = 993, scheme = "tls", path = "/"})})
+assert_false(ok, "tls with path unexpectedly valid")
+
+ok, err = policy.validate_policy({
+    policy_id = "sandbox-1",
+    rules = {{
+        id = "tls-inject",
+        match = {sni = "imap.qq.com", port = 993, scheme = "tls"},
+        action = {allow = true, inject = {{header = "Authorization", secret = "s"}}},
+    }},
+})
+assert_false(ok, "tls with inject unexpectedly valid")
+
+-- TLS handshake SNI precheck (runs before cert_signer.serve).
+local pre_pol = {
+    policy_id = "sb-precheck",
+    rules = {
+        {id = "deny-evil", match = {sni = "evil.example.com"}, action = {allow = false}},
+        {id = "deny-path", match = {host = "api.example.com", path = "/admin/*"}, action = {allow = false}},
+        {id = "allow-wild", match = {host = "*.example.com"}, action = {allow = true}},
+        {id = "allow-ip", match = {host = "93.184.216.34"}, action = {allow = true}},
+    },
+}
+assert_false(access._precheck_sni_with_policy(pre_pol, "evil.example.com", "1.1.1.1", 443),
+    "unconditional deny must block at SNI precheck")
+assert_true(access._precheck_sni_with_policy(pre_pol, "api.example.com", "1.1.1.1", 443),
+    "path-scoped deny must allow handshake so HTTP phase can evaluate path")
+assert_true(access._precheck_sni_with_policy(pre_pol, "foo.example.com", "1.1.1.1", 443),
+    "wildcard allow must pass SNI precheck")
+assert_false(access._precheck_sni_with_policy(pre_pol, "random.attacker.net", "1.1.1.1", 443),
+    "unmatched SNI must be rejected before leaf cert signing")
+assert_false(access._precheck_sni_with_policy(pre_pol, "foo.example.com", "1.1.1.1", 8443),
+    "wrong port must fail SNI precheck")
+assert_true(access._precheck_sni_with_policy(pre_pol, nil, "93.184.216.34", 443),
+    "explicit IP-literal rule without SNI should pass precheck")
+assert_false(access._precheck_sni_with_policy(pre_pol, nil, "8.8.8.8", 443),
+    "unmatched no-SNI IP must fail precheck")
+
+-- Stream TLS matcher & upstream_resolver global egress policy guard.
+local stream = require "stream_phase"
+local resolver = require "upstream_resolver"
+local stream_pol = {
+    policy_id = "sb-stream",
+    rules = {
+        {id = "deny-bad", match = {sni = "bad.qq.com", port = 993, scheme = "tls"}, action = {allow = false}},
+        {id = "allow-qq", match = {sni = "*.qq.com", port = 993, scheme = "tls"}, action = {allow = true}},
+        {id = "allow-https", match = {sni = "web.qq.com", port = 443, scheme = "https"}, action = {allow = true}},
+    },
+}
+assert_true(stream._match_policy(stream_pol, "imap.qq.com", 993), "wildcard tls rule should allow imap.qq.com:993")
+assert_false(stream._match_policy(stream_pol, "bad.qq.com", 993), "explicit tls deny should block bad.qq.com:993")
+assert_false(stream._match_policy(stream_pol, "web.qq.com", 443), "https rule must not match stream tls")
+assert_false(stream._match_policy(stream_pol, "", 993), "missing SNI must be denied on stream tls")
+
+-- 1) Before any sync, upstream_resolver uses fail-closed RFC 6890 defaults
+--    (including 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 127.0.0.0/8).
+resolver._reset_cache()
+local rip, rerr, rstatus = resolver.resolve_and_check("imap.qq.com", "5.6.7.8", 993, function(d)
+    assert_true(d == "imap.qq.com")
+    return {"10.0.0.5", "169.254.169.254", "198.51.100.9", "14.18.175.202"}, nil
+end)
+assert_true(rip == "14.18.175.202", "resolver should skip RFC6890 IPs and return public IP, got " .. tostring(rip))
+
+rip, rerr, rstatus = resolver.resolve_and_check("evil-rebind.com", "5.6.7.8", 443, function()
+    return {"127.0.0.1", "10.20.30.40", "169.254.169.254"}, nil
+end)
+assert_false(rip, "all-denied RFC6890 resolved IPs must fail closed")
+assert_true(rstatus == 403 and rerr == "upstream_ip_denied")
+
+-- 2) Synced global_egress: global_allow_out exempts global_deny_out (CIDR & port-scoped TCP).
+ok, err = resolver.set_global_egress({
+    allow_out = {"10.1.0.0/24", "10.2.0.5:443:tcp", "10.2.0.5:53:udp", "10.2.0.9:icmp"},
+    deny_out  = {"10.0.0.0/8", "127.0.0.0/8", "198.51.100.0/24"},
+})
+assert_true(ok, "valid global_egress rejected: " .. tostring(err))
+
+-- CIDR exemption allows any port in 10.1.0.0/24.
+rip, rerr = resolver.resolve_and_check("vpc-api.internal", "1.1.1.1", 8443, function()
+    return {"10.1.0.12"}, nil
+end)
+assert_true(rip == "10.1.0.12", "global_allow_out CIDR must exempt global_deny_out")
+
+-- Port-scoped TCP exemption allows ONLY 10.2.0.5:443, not 8443, and UDP exemption does not exempt TCP.
+rip, rerr = resolver.resolve_and_check("svc.internal", "1.1.1.1", 443, function()
+    return {"10.2.0.5"}, nil
+end)
+assert_true(rip == "10.2.0.5", "port-scoped TCP global_allow_out must exempt matching port")
+
+rip, rerr, rstatus = resolver.resolve_and_check("svc.internal", "1.1.1.1", 8443, function()
+    return {"10.2.0.5"}, nil
+end)
+assert_false(rip, "port-scoped TCP global_allow_out must NOT exempt other ports")
+assert_true(rstatus == 403)
+
+rip, rerr, rstatus = resolver.resolve_and_check("dns.internal", "1.1.1.1", 53, function()
+    return {"10.2.0.5"}, nil
+end)
+assert_false(rip, "UDP-only global_allow_out must NOT exempt TCP upstream")
+assert_true(rstatus == 403)
+
+-- Non-exempted 10.3.0.1 remains denied.
+rip, rerr, rstatus = resolver.resolve_and_check("blocked.internal", "1.1.1.1", 443, function()
+    return {"10.3.0.1"}, nil
+end)
+assert_false(rip, "non-exempted global_deny_out IP must be denied")
+assert_true(rstatus == 403)
+
+-- 3) Disabled global egress (empty allow_out + empty deny_out) allows private IPs cleanly.
+ok, err = resolver.set_global_egress({allow_out = {}, deny_out = {}})
+assert_true(ok, "empty global_egress rejected: " .. tostring(err))
+rip, rerr = resolver.resolve_and_check("lab.internal", "1.1.1.1", 443, function()
+    return {"10.9.9.9"}, nil
+end)
+assert_true(rip == "10.9.9.9", "disabled global_egress must allow private upstream")
+
+-- 4) Validation rejects 0.0.0.0/0 in allow_out and malformed deny_out CIDRs.
+ok = resolver.set_global_egress({allow_out = {"0.0.0.0/0"}, deny_out = {}})
+assert_false(ok, "0.0.0.0/0 in global_allow_out must be rejected")
+ok = resolver.set_global_egress({allow_out = {}, deny_out = {"not-a-cidr"}})
+assert_false(ok, "malformed global_deny_out must be rejected")
+
+resolver._reset_cache()
+
+rip, rerr, rstatus = resolver.resolve_and_check("nxdomain.invalid", "5.6.7.8", 443, function()
+    return nil, "dns_errcode:3"
+end)
+assert_false(rip, "DNS failure must not fall back to $server_addr")
+assert_true(rstatus == 502)
+
+-- Multi-A DNS response: denied IPs are filtered out, and allowed IPs are
+-- selected in round-robin order across calls instead of pinning to ips[1].
+resolver._reset_cache()
+local multi_lookup = function()
+    return {"10.0.0.1", "93.184.216.34", "169.254.169.254", "93.184.216.35", "93.184.216.36"}, nil
+end
+local pick1 = resolver.resolve_and_check("rr.example.com", "1.1.1.1", 443, multi_lookup)
+local pick2 = resolver.resolve_and_check("rr.example.com", "1.1.1.1", 443, multi_lookup)
+local pick3 = resolver.resolve_and_check("rr.example.com", "1.1.1.1", 443, multi_lookup)
+local pick4 = resolver.resolve_and_check("rr.example.com", "1.1.1.1", 443, multi_lookup)
+assert_true(pick1 == "93.184.216.34", "expected 1st allowed IP, got " .. tostring(pick1))
+assert_true(pick2 == "93.184.216.35", "expected 2nd allowed IP, got " .. tostring(pick2))
+assert_true(pick3 == "93.184.216.36", "expected 3rd allowed IP, got " .. tostring(pick3))
+assert_true(pick4 == "93.184.216.34", "expected wrap-around to 1st allowed IP, got " .. tostring(pick4))
 
 -- normalize_identity: bare IP and /32 spelling aggregate under one identity,
 -- so a per-(host,port) scheme conflict across the two spellings is caught

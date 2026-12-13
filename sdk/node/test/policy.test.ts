@@ -92,6 +92,39 @@ describe("serializeRule", () => {
     expect(wire.match).toEqual({ sni: "*", port: 8443, scheme: "https" });
   });
 
+  it("validates scheme 'tls' rules", () => {
+    const wire = serializeRule({
+      name: "grpc_tls",
+      match: { sni: "grpc.example.com", port: 9443, scheme: "TLS" as never },
+      action: { allow: true },
+    });
+    expect(wire.match).toEqual({ sni: "grpc.example.com", port: 9443, scheme: "tls" });
+
+    expect(() =>
+      serializeRule({
+        name: "bad_no_port",
+        match: { sni: "grpc.example.com", scheme: "tls" },
+        action: { allow: true },
+      }),
+    ).toThrow(/port/);
+
+    expect(() =>
+      serializeRule({
+        name: "bad_host",
+        match: { host: "grpc.example.com", port: 9443, scheme: "tls" },
+        action: { allow: true },
+      }),
+    ).toThrow(/host/);
+
+    expect(() =>
+      serializeRule({
+        name: "bad_inject",
+        match: { sni: "grpc.example.com", port: 9443, scheme: "tls" },
+        action: { allow: true, inject: [{ header: "X-A", secret: "s" }] },
+      }),
+    ).toThrow(/inject/);
+  });
+
   it("serializes injected credentials", () => {
     const wire = serializeRule({
       name: "r1",
@@ -179,7 +212,7 @@ describe("serializeRule", () => {
         match: { host: "api.example.com", scheme: "gopher" as "http" },
         action: { allow: true },
       }),
-    ).toThrow("match.scheme must be 'http' or 'https'");
+    ).toThrow("match.scheme must be 'http', 'https', or 'tls'");
   });
 
   it("accepts scheme alone (legacy default-set filter)", () => {
@@ -341,7 +374,7 @@ describe("port-scoped allowOut targets", () => {
     expect(() => validateAllowOutDomainsRequireDenyAll([target])).not.toThrow();
   });
 
-  it.each(["imap.qq.com:993:tcp", "*.qq.com:465:tcp", "IMAP.QQ.com.:icmp"])(
+  it.each(["api.example.com:8443:https", "*.example.com:9443:tls", "API.Example.com.:8080:HTTP"])(
     "treats domain target %s as a domain that needs deny-all",
     (target) => {
       expect(() => validateAllowOutDomainsRequireDenyAll([target])).toThrow(/must disable public/);
@@ -362,6 +395,7 @@ describe("port-scoped allowOut targets", () => {
     "1.2.3.4:993:icmp",
     "1.2.3.4:icmp:8",
     "1.2.3.4:993:sctp",
+    "1.2.3.4:443:https",
     "1.2.3.4:993:tcp:x",
     "10.0.0.0/24:993:tcp",
     "1.2.3.4/31:993:tcp",
@@ -372,8 +406,11 @@ describe("port-scoped allowOut targets", () => {
     "1.2.3.4/032:icmp",
     ":993:tcp",
     "999.1.1.1:53:udp",
-    "a b.com:53:udp",
-    "api.*.example.com:53:udp",
+    "a b.com:8443:https",
+    "api.*.example.com:8443:https",
+    "imap.qq.com:993:tcp",
+    "dns.example.com:53:udp",
+    "example.com:icmp",
   ])("rejects %s with ApiError(400)", (target) => {
     let thrown: unknown;
     try {

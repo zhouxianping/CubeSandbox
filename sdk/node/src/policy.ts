@@ -17,7 +17,7 @@ import { ApiError } from "./exceptions.js";
 /** Align with e2b maxNetworkRuleHeaderValueLen; under nginx's 8k header buffers. */
 export const SECRET_MAX_BYTES = 2048;
 
-export type Scheme = "http" | "https";
+export type Scheme = "http" | "https" | "tls";
 
 export type Method =
   | "GET"
@@ -117,26 +117,16 @@ function validateScheme(value: unknown, field: string): Scheme | undefined {
     return undefined;
   }
   if (typeof value !== "string") {
-    throw new Error(`${field} must be 'http' or 'https', got ${JSON.stringify(value)}`);
+    throw new Error(`${field} must be 'http', 'https', or 'tls', got ${JSON.stringify(value)}`);
   }
   const normalized = value.trim().toLowerCase();
-  if (normalized !== "http" && normalized !== "https") {
-    throw new Error(`${field} must be 'http' or 'https', got ${JSON.stringify(value)}`);
+  if (normalized !== "http" && normalized !== "https" && normalized !== "tls") {
+    throw new Error(`${field} must be 'http', 'https', or 'tls', got ${JSON.stringify(value)}`);
   }
   return normalized;
 }
 
-/**
- * Client-side validation of the port/scheme pair, mirroring the Python SDK
- * contract and the CubeAPI/CubeMaster server-side checks: a set port must be
- * an integer in [1, 65535] and must be paired with a scheme. Scheme alone
- * (no port) stays legal — it filters HTTP vs HTTPS on the default {80, 443}
- * set, which is the classic behavior, not the port-scoped feature.
- *
- * Not strictly required (the server would reject the same shape) but catches
- * typos before the network round-trip.
- */
-function validateMatchPortScheme(match: Match): void {
+function validateMatchPortScheme(match: Match, scheme?: Scheme): void {
   if (match.port !== undefined) {
     if (typeof match.port !== "number" || !Number.isInteger(match.port)) {
       throw new Error(`match.port must be an int, got ${typeof match.port}`);
@@ -148,13 +138,27 @@ function validateMatchPortScheme(match: Match): void {
       throw new Error("match.port requires match.scheme to be set");
     }
   }
+  if (scheme === "tls") {
+    if (match.port === undefined) {
+      throw new Error("match.scheme 'tls' requires match.port to be set");
+    }
+    if (match.host !== undefined && match.host.trim() !== "") {
+      throw new Error("match.scheme 'tls' does not support match.host (use sni)");
+    }
+    if (match.method !== undefined && match.method.length > 0) {
+      throw new Error("match.scheme 'tls' does not support match.method");
+    }
+    if (match.path !== undefined && match.path.trim() !== "") {
+      throw new Error("match.scheme 'tls' does not support match.path");
+    }
+  }
 }
 
 function serializeMatch(match: Match): Record<string, unknown> {
   // Validate and normalize before emitting the wire form so the canonical
   // lowercase scheme reaches the server regardless of caller casing.
   const scheme = validateScheme(match.scheme, "match.scheme");
-  validateMatchPortScheme(match);
+  validateMatchPortScheme(match, scheme);
   const out: Record<string, unknown> = {};
   if (match.sni !== undefined) out.sni = match.sni;
   if (match.host !== undefined) out.host = match.host;
@@ -191,9 +195,13 @@ function serializeAction(action: Action): Record<string, unknown> {
 
 /** Serialize a {@link Rule} to the wire JSON shape used by CubeEgress. */
 export function serializeRule(rule: Rule, _index = 0): Record<string, unknown> {
+  const match = serializeMatch(rule.match);
+  if (match.scheme === "tls" && rule.action.inject && rule.action.inject.length > 0) {
+    throw new Error("Rule with scheme 'tls' does not support action.inject");
+  }
   return {
     name: rule.name,
-    match: serializeMatch(rule.match),
+    match,
     action: serializeAction(rule.action),
   };
 }
@@ -338,39 +346,18 @@ function isPortScopedTarget(target: string): boolean {
 }
 
 /**
- * Parse `"<host>:<port>:tcp|udp"` or `"<host>:icmp"` and return the host.
- * Mirrors the server: a port requires tcp or udp, icmp takes no port, and the
- * host is a single IPv4 address or a domain (no CIDR). Throws
- * {@link ApiError} (400) otherwise.
+ * Parse `"<ip>:<port>:tcp|udp"`, `"<ip>:icmp"`, or `"<domain>:<port>:http|https|tls"`
+ * and return the host. Throws {@link ApiError} (400) otherwise.
  */
 function parsePortScopedTarget(target: string): string {
   const bad = (reason: string) => new ApiError(`invalid allow_out target '${target}': ${reason}`, 400);
   const parts = target.split(":");
-  if (parts.length === 2) {
-    if (parts[1].toLowerCase() !== "icmp") {
-      throw bad("want <host>:<port>:tcp, <host>:<port>:udp or <host>:icmp");
-    }
-  } else if (parts.length === 3) {
-    const [, port, rawProto] = parts;
-    const proto = rawProto.toLowerCase();
-    if (proto === "icmp") {
-      throw bad("icmp takes no port, use <host>:icmp");
-    }
-    if (proto !== "tcp" && proto !== "udp") {
-      throw bad("protocol must be tcp or udp");
-    }
-    if (!/^[1-9][0-9]{0,4}$/.test(port) || Number(port) > 65535) {
-      throw bad("port must be a decimal number in 1-65535");
-    }
-  } else {
-    throw bad("want <host>:<port>:tcp, <host>:<port>:udp or <host>:icmp");
+  if (parts.length !== 2 && parts.length !== 3) {
+    throw bad("want <ip>:<port>:tcp|udp, <ip>:icmp, or <domain>:<port>:http|https|tls");
   }
 
   let host = parts[0];
   if (host.includes("/")) {
-    // "<ip>/32" names the same single address; anything wider cannot carry a port.
-    // Split at the first "/" only, like the server: "1.2.3.4/32/24" has
-    // prefix "32/24" and is rejected rather than truncated to "/32".
     const slash = host.indexOf("/");
     const addr = host.slice(0, slash);
     const prefix = host.slice(slash + 1);
@@ -384,14 +371,47 @@ function parsePortScopedTarget(target: string): string {
   if (!host) {
     throw bad("empty host");
   }
+
+  let isIp = false;
   if (isIPv4(host)) {
+    isIp = true;
+  } else if (isDottedDecimalLike(host)) {
+    throw new ApiError(`unsupported allow_out IP target: ${target}`, 400);
+  } else if (!isDomainAllowOutTarget(host)) {
+    throw new ApiError(`invalid allow_out domain target: ${target}`, 400);
+  }
+
+  if (isIp) {
+    if (parts.length === 2) {
+      if (parts[1].toLowerCase() !== "icmp") {
+        throw bad("want <ip>:<port>:tcp, <ip>:<port>:udp or <ip>:icmp");
+      }
+      return host;
+    }
+    const [, port, rawProto] = parts;
+    const proto = rawProto.toLowerCase();
+    if (proto === "icmp") {
+      throw bad("icmp takes no port, use <ip>:icmp");
+    }
+    if (proto !== "tcp" && proto !== "udp") {
+      throw bad("IP port-scoped protocol must be tcp or udp");
+    }
+    if (!/^[1-9][0-9]{0,4}$/.test(port) || Number(port) > 65535) {
+      throw bad("port must be a decimal number in 1-65535");
+    }
     return host;
   }
-  if (isDottedDecimalLike(host)) {
-    throw new ApiError(`unsupported allow_out IP target: ${target}`, 400);
+
+  if (parts.length !== 3) {
+    throw bad("domain port-scoped targets must be <domain>:<port>:http|https|tls");
   }
-  if (!isDomainAllowOutTarget(host)) {
-    throw new ApiError(`invalid allow_out domain target: ${target}`, 400);
+  const [, port, rawProto] = parts;
+  const proto = rawProto.toLowerCase();
+  if (proto !== "http" && proto !== "https" && proto !== "tls") {
+    throw bad("domain port-scoped protocol must be http, https or tls");
+  }
+  if (!/^[1-9][0-9]{0,4}$/.test(port) || Number(port) > 65535) {
+    throw bad("port must be a decimal number in 1-65535");
   }
   return host;
 }

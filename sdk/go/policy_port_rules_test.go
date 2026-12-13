@@ -14,14 +14,14 @@ import (
 
 func TestParsePortScopedTargetAcceptsValidEntries(t *testing.T) {
 	cases := map[string]string{
-		"203.0.113.10:993:tcp":   "203.0.113.10",
-		"8.8.8.8:53:UDP":         "8.8.8.8",
-		"8.8.8.8:icmp":           "8.8.8.8",
-		"imap.qq.com:993:tcp":    "imap.qq.com",
-		"IMAP.QQ.com.:65535:tcp": "IMAP.QQ.com.",
-		"*.qq.com:465:tcp":       "*.qq.com",
-		"10.0.0.56/32:3000:tcp":  "10.0.0.56",
-		"10.0.0.56/32:icmp":      "10.0.0.56",
+		"203.0.113.10:993:tcp":       "203.0.113.10",
+		"8.8.8.8:53:UDP":             "8.8.8.8",
+		"8.8.8.8:icmp":               "8.8.8.8",
+		"api.example.com:8080:http":  "api.example.com",
+		"API.Example.com.:8443:HTTPS": "API.Example.com.",
+		"*.example.com:9443:tls":     "*.example.com",
+		"10.0.0.56/32:3000:tcp":      "10.0.0.56",
+		"10.0.0.56/32:icmp":          "10.0.0.56",
 	}
 	for target, want := range cases {
 		if !isPortScopedTarget(target) {
@@ -48,6 +48,7 @@ func TestValidateRejectsInvalidPortScopedEntries(t *testing.T) {
 		"1.2.3.4:993:icmp",
 		"1.2.3.4:icmp:8",
 		"1.2.3.4:993:sctp",
+		"1.2.3.4:443:https",
 		"1.2.3.4:993:tcp:x",
 		"10.0.0.0/24:993:tcp",
 		"1.2.3.4/31:993:tcp",
@@ -58,8 +59,11 @@ func TestValidateRejectsInvalidPortScopedEntries(t *testing.T) {
 		"1.2.3.4/032:icmp",
 		":993:tcp",
 		"999.1.1.1:53:udp",
-		"a b.com:53:udp",
-		"api.*.example.com:53:udp",
+		"a b.com:8443:https",
+		"api.*.example.com:8443:https",
+		"imap.qq.com:993:tcp",
+		"dns.example.com:53:udp",
+		"example.com:icmp",
 	} {
 		err := validateAllowOutDomainsRequireDenyAll([]string{target}, nil, true)
 		var apiErr *APIError
@@ -78,13 +82,16 @@ func TestIPv6IsNotPortScoped(t *testing.T) {
 }
 
 func TestPortScopedDomainRequiresDenyAll(t *testing.T) {
-	if !isDomainAllowOutTarget("imap.qq.com:993:tcp") {
+	if !isDomainAllowOutTarget("api.example.com:8443:https") {
 		t.Fatal("a port-scoped domain must count as a domain")
+	}
+	if !isDomainAllowOutTarget("grpc.example.com:9443:tls") {
+		t.Fatal("a tls port-scoped domain must count as a domain")
 	}
 	if isDomainAllowOutTarget("203.0.113.10:993:tcp") {
 		t.Fatal("a port-scoped IP must not count as a domain")
 	}
-	err := validateAllowOutDomainsRequireDenyAll([]string{"imap.qq.com:993:tcp"}, nil, false)
+	err := validateAllowOutDomainsRequireDenyAll([]string{"api.example.com:8443:https"}, nil, false)
 	if err == nil || !strings.Contains(err.Error(), "must disable public") {
 		t.Fatalf("err=%v, want the deny-all guard", err)
 	}
@@ -92,13 +99,41 @@ func TestPortScopedDomainRequiresDenyAll(t *testing.T) {
 		allowOut, denyOut []string
 		denyAll           bool
 	}{
-		{[]string{"imap.qq.com:993:tcp"}, []string{"0.0.0.0/0"}, false},
-		{[]string{"imap.qq.com:993:tcp"}, nil, true},
+		{[]string{"api.example.com:8443:https"}, []string{"0.0.0.0/0"}, false},
+		{[]string{"grpc.example.com:9443:tls"}, nil, true},
 		{[]string{"203.0.113.10:993:tcp", "8.8.8.8:icmp"}, nil, false},
 	} {
 		if err := validateAllowOutDomainsRequireDenyAll(tc.allowOut, tc.denyOut, tc.denyAll); err != nil {
 			t.Errorf("%v / %v / denyAll=%v: %v", tc.allowOut, tc.denyOut, tc.denyAll, err)
 		}
+	}
+}
+
+func TestTLSSchemeValidation(t *testing.T) {
+	if err := (Match{SNI: "grpc.example.com", Port: 9443, Scheme: "tls"}).validate(); err != nil {
+		t.Fatalf("valid tls match rejected: %v", err)
+	}
+	if err := (Match{SNI: "grpc.example.com", Scheme: "tls"}).validate(); err == nil {
+		t.Fatal("tls without port accepted")
+	}
+	if err := (Match{Host: "grpc.example.com", Port: 9443, Scheme: "tls"}).validate(); err == nil {
+		t.Fatal("tls with host accepted")
+	}
+	if err := (Match{SNI: "grpc.example.com", Port: 9443, Scheme: "tls", Method: []string{"GET"}}).validate(); err == nil {
+		t.Fatal("tls with method accepted")
+	}
+	if err := (Match{SNI: "grpc.example.com", Port: 9443, Scheme: "tls", Path: "/v1"}).validate(); err == nil {
+		t.Fatal("tls with path accepted")
+	}
+	_, err := buildNetworkPayload(NetworkOptions{
+		Rules: []Rule{{
+			Name:   "tls-inject",
+			Match:  Match{SNI: "grpc.example.com", Port: 9443, Scheme: "tls"},
+			Action: Action{Allow: true, Inject: []Inject{{Header: "X-A", Secret: "s"}}},
+		}},
+	}, true)
+	if err == nil || !strings.Contains(err.Error(), "action.inject") {
+		t.Fatalf("tls with inject should fail, got %v", err)
 	}
 }
 

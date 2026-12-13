@@ -15,6 +15,7 @@ const (
 	flowVerdictSNAT         = uint8(1)
 	flowVerdictHTTP         = uint8(2)
 	flowVerdictHTTPS        = uint8(3)
+	flowVerdictTLS          = uint8(4)
 	ipprotoICMP             = uint8(1)
 	ipprotoTCP              = uint8(6)
 	ipprotoUDP              = uint8(17)
@@ -25,6 +26,7 @@ type egressPolicyTestEnv struct {
 	recheckProgram *ebpf.Program
 	allowOut       *ebpf.Map
 	denyOut        *ebpf.Map
+	mvmMeta        *ebpf.Map
 	allowInnerSpec *ebpf.MapSpec
 	denyInnerSpec  *ebpf.MapSpec
 }
@@ -46,7 +48,7 @@ func loadEgressPolicyTestEnv(t *testing.T) *egressPolicyTestEnv {
 
 	for name, mapSpec := range spec.Maps {
 		switch name {
-		case ".rodata", "allow_out_v3", "deny_out", "global_allow_out", "global_deny_out":
+		case ".rodata", "allow_out_v3", "deny_out", "global_allow_out", "global_deny_out", "ifindex_to_mvmmeta":
 			mapSpec.Pinning = ebpf.PinNone
 		default:
 			delete(spec.Maps, name)
@@ -67,10 +69,11 @@ func loadEgressPolicyTestEnv(t *testing.T) *egressPolicyTestEnv {
 		recheckProgram: coll.Programs["test_session_policy_revoked"],
 		allowOut:       coll.Maps["allow_out_v3"],
 		denyOut:        coll.Maps["deny_out"],
+		mvmMeta:        coll.Maps["ifindex_to_mvmmeta"],
 		allowInnerSpec: allowInnerSpec,
 		denyInnerSpec:  denyInnerSpec,
 	}
-	if env.program == nil || env.recheckProgram == nil || env.allowOut == nil || env.denyOut == nil {
+	if env.program == nil || env.recheckProgram == nil || env.allowOut == nil || env.denyOut == nil || env.mvmMeta == nil {
 		t.Fatal("loaded egress policy program or maps missing")
 	}
 	return env
@@ -547,47 +550,6 @@ func TestClassifyEgressFlowL7VerdictByRowForm(t *testing.T) {
 	}
 }
 
-func TestClassifyEgressFlowExpiredAllow(t *testing.T) {
-	env := loadEgressPolicyTestEnv(t)
-	tests := []struct {
-		name      string
-		prefixlen uint32
-	}{
-		{name: "expired exact L7 then deny", prefixlen: 48},
-		{name: "expired fallback IP then deny", prefixlen: 32},
-	}
-
-	for i, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			ifindex := uint32(200 + i)
-			allowInner, denyInner := env.attachInnerMaps(t, ifindex)
-			daddr := mustParseCIDRForTest(t, "192.0.2.10").IP
-			dport := htonsPort(443)
-			allowKey := lpmKeyV3{Prefixlen: tt.prefixlen, IP: daddr}
-			allowValue := netPolicyValueV3{ExpiresAtNS: 1}
-			if tt.prefixlen == 48 {
-				allowKey.Port = dport
-				allowValue.Flags = uint8(netPolicyFlagL7Required)
-				allowValue.Scheme = L7SchemeHTTPS
-			}
-			if err := allowInner.Put(&allowKey, &allowValue); err != nil {
-				t.Fatalf("insert expired /%d allow rule: %v", tt.prefixlen, err)
-			}
-
-			denyAll := mustParseCIDRForTest(t, "0.0.0.0/0")
-			denyValue := uint32(1)
-			if err := denyInner.Put(&denyAll, &denyValue); err != nil {
-				t.Fatalf("insert deny-all rule: %v", err)
-			}
-
-			got := runEgressPolicyCase(t, env.program, ifindex, daddr, dport)
-			if got != flowVerdictReject {
-				t.Fatalf("verdict=%d, want FLOW_REJECT", got)
-			}
-		})
-	}
-}
-
 const sessionRecheckCaseLen = 28
 
 // sessionRecheckCase mirrors struct session_recheck_case in
@@ -838,6 +800,64 @@ func TestSessionPolicyRevoked(t *testing.T) {
 			}
 			if got.sessPolicyVersion != tt.wantVersion {
 				t.Errorf("session policy_version=%d, want %d", got.sessPolicyVersion, tt.wantVersion)
+			}
+		})
+	}
+}
+
+func TestClassifyEgressFlowStaticL7SteerPorts(t *testing.T) {
+	env := loadEgressPolicyTestEnv(t)
+	ifindex := uint32(707)
+	allowInner, denyInner := env.attachInnerMaps(t, ifindex)
+
+	// deny-all 0.0.0.0/0
+	denyAll := mustParseCIDRForTest(t, "0.0.0.0/0")
+	staticVal := uint32(netPolicyValueStatic)
+	if err := denyInner.Update(&denyAll, &staticVal, ebpf.UpdateAny); err != nil {
+		t.Fatalf("install deny_out 0.0.0.0/0: %v", err)
+	}
+
+	// Explicit static IP allow_out for 198.51.100.10 (SNAT beats L7 port steering).
+	explicitIP := mustParseCIDRForTest(t, "198.51.100.10/32")
+	explicitKey := lpmKeyV3{Prefixlen: 32, IP: explicitIP.IP}
+	explicitVal := netPolicyValueV3{KeyPrefixlen: 32}
+	if err := allowInner.Update(&explicitKey, &explicitVal, ebpf.UpdateAny); err != nil {
+		t.Fatalf("install allow_out_v3 explicit IP: %v", err)
+	}
+
+	// Configure mvm_meta.l7_ports: 80/HTTP, 443/HTTPS, 9443/TLS.
+	meta := mvmMetadata{
+		PolicyFlags: policyFlagL7SteerEnabled,
+		L7PortCount: 3,
+	}
+	meta.L7Ports[0] = l7PortEntry{Port: htonsPort(80), Scheme: L7SchemeHTTP}
+	meta.L7Ports[1] = l7PortEntry{Port: htonsPort(443), Scheme: L7SchemeHTTPS}
+	meta.L7Ports[2] = l7PortEntry{Port: htonsPort(9443), Scheme: L7SchemeTLS}
+	if err := env.mvmMeta.Update(&ifindex, &meta, ebpf.UpdateAny); err != nil {
+		t.Fatalf("install mvm_meta: %v", err)
+	}
+
+	anyPublicIP := mustParseCIDRForTest(t, "93.184.216.34/32").IP
+	tests := []struct {
+		name  string
+		daddr uint32
+		dport uint16
+		proto uint8
+		want  uint8
+	}{
+		{"TCP 80 -> FLOW_HTTP", anyPublicIP, htonsPort(80), ipprotoTCP, flowVerdictHTTP},
+		{"TCP 443 -> FLOW_HTTPS", anyPublicIP, htonsPort(443), ipprotoTCP, flowVerdictHTTPS},
+		{"TCP 9443 -> FLOW_TLS", anyPublicIP, htonsPort(9443), ipprotoTCP, flowVerdictTLS},
+		{"TCP 22 unsteered -> FLOW_REJECT", anyPublicIP, htonsPort(22), ipprotoTCP, flowVerdictReject},
+		{"UDP 443 never steered -> FLOW_REJECT", anyPublicIP, htonsPort(443), ipprotoUDP, flowVerdictReject},
+		{"ICMP never steered -> FLOW_REJECT", anyPublicIP, 0, ipprotoICMP, flowVerdictReject},
+		{"Explicit allow_out IP beats mvm_meta.l7_ports -> FLOW_SNAT", explicitIP.IP, htonsPort(443), ipprotoTCP, flowVerdictSNAT},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := runEgressPolicyCaseProto(t, env.program, ifindex, tt.daddr, tt.dport, tt.proto)
+			if got != tt.want {
+				t.Fatalf("verdict=%d, want %d", got, tt.want)
 			}
 		})
 	}

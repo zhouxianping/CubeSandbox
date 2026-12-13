@@ -331,3 +331,106 @@ func TestCollectNodeLocalGlobalDenyCIDRsWithDeviceAndCubeRouter(t *testing.T) {
 		t.Fatalf("collectNodeLocalGlobalDenyCIDRs(ipv6/nil) = %v, want %v", v6, wantV6)
 	}
 }
+
+func TestSyncGlobalEgressPolicyMirrorsToCubeEgressAndRetries(t *testing.T) {
+	cubeletconfig.ResetGlobalEgressAppliedStatus()
+	t.Cleanup(cubeletconfig.ResetGlobalEgressAppliedStatus)
+
+	dir := t.TempDir()
+	policyPath := filepath.Join(dir, globalegress.PolicyFileName)
+
+	c := newCreateTestController(t, nil)
+	c.cfg.GlobalEgressPolicyPath = policyPath
+	c.nodeLocalDenyCIDRs = []string{"192.168.0.0/18"}
+	fakeVS := c.cubevsAdapter.(*fakeCubeVSAdapter)
+	fakeEgress := &fakeCubeEgressAdapter{
+		configured:    true,
+		putGlobalErrs: []error{errors.New("cubeegress starting")},
+	}
+	c.cubeEgressAdapter = fakeEgress
+
+	// Before first sync, DumpGlobalEgressPolicy returns nil.
+	if dump, err := c.DumpGlobalEgressPolicy(context.Background()); err != nil || dump != nil {
+		t.Fatalf("DumpGlobalEgressPolicy before sync = (%+v, %v), want (nil, nil)", dump, err)
+	}
+
+	writePolicy := func(pf globalegress.PolicyFile) {
+		t.Helper()
+		raw, err := globalegress.MarshalPolicyFile(pf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(policyPath, raw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writePolicy(globalegress.PolicyFile{
+		Revision: 1,
+		Spec: globalegress.Spec{
+			Enabled:             true,
+			DenyOut:             []string{"10.0.0.0/8"},
+			AllowOut:            []string{"10.0.0.5:443:tcp"},
+			AutoAllowDefaultDNS: false,
+			AutoDenyNodeLocal:   true,
+		},
+	})
+
+	// 1. First sync: CubeVS succeeds, CubeEgress fails transiently (non-fatal).
+	if err := c.SyncGlobalEgressPolicy(nil); err != nil {
+		t.Fatalf("SyncGlobalEgressPolicy failed on transient CubeEgress error: %v", err)
+	}
+	if len(fakeVS.syncedGlobalPolicies) != 1 || fakeEgress.putGlobalCalls != 1 {
+		t.Fatalf("sync counts = (vs:%d, egress:%d), want (1, 1)", len(fakeVS.syncedGlobalPolicies), fakeEgress.putGlobalCalls)
+	}
+	// DumpGlobalEgressPolicy already reflects the authoritative CubeVS policy so
+	// CubeEgress bootstrap recovers immediately if it starts next.
+	dump, err := c.DumpGlobalEgressPolicy(context.Background())
+	if err != nil || dump == nil {
+		t.Fatalf("DumpGlobalEgressPolicy = (%+v, %v), want non-nil", dump, err)
+	}
+	if !slices.Equal(dump.AllowOut, []string{"10.0.0.5:443:tcp"}) ||
+		!slices.Equal(dump.DenyOut, []string{"10.0.0.0/8", "192.168.0.0/18"}) {
+		t.Fatalf("DumpGlobalEgressPolicy = %+v", dump)
+	}
+
+	// 2. Second tick: CubeVS is already up to date, ONLY CubeEgress is retried and succeeds.
+	if err := c.SyncGlobalEgressPolicy(nil); err != nil {
+		t.Fatalf("SyncGlobalEgressPolicy retry: %v", err)
+	}
+	if len(fakeVS.syncedGlobalPolicies) != 1 || fakeEgress.putGlobalCalls != 2 {
+		t.Fatalf("sync counts after retry = (vs:%d, egress:%d), want (1, 2)", len(fakeVS.syncedGlobalPolicies), fakeEgress.putGlobalCalls)
+	}
+
+	// 3. Third tick with no changes: both CubeVS and CubeEgress are skipped.
+	if err := c.SyncGlobalEgressPolicy(nil); err != nil {
+		t.Fatalf("SyncGlobalEgressPolicy idempotent: %v", err)
+	}
+	if len(fakeVS.syncedGlobalPolicies) != 1 || fakeEgress.putGlobalCalls != 2 {
+		t.Fatalf("sync counts after idempotent tick = (vs:%d, egress:%d), want (1, 2)", len(fakeVS.syncedGlobalPolicies), fakeEgress.putGlobalCalls)
+	}
+
+	// 4. Disabled policy (rev 2) pushes empty allow_out and deny_out to CubeEgress.
+	writePolicy(globalegress.PolicyFile{
+		Revision: 2,
+		Spec: globalegress.Spec{
+			Enabled:  false,
+			DenyOut:  []string{"10.0.0.0/8"},
+			AllowOut: []string{"10.0.0.5:443:tcp"},
+		},
+	})
+	if err := c.SyncGlobalEgressPolicy(nil); err != nil {
+		t.Fatalf("SyncGlobalEgressPolicy disabled: %v", err)
+	}
+	if len(fakeVS.syncedGlobalPolicies) != 2 || fakeEgress.putGlobalCalls != 3 {
+		t.Fatalf("sync counts after disable = (vs:%d, egress:%d), want (2, 3)", len(fakeVS.syncedGlobalPolicies), fakeEgress.putGlobalCalls)
+	}
+	if fakeEgress.lastGlobalPolicy == nil || len(fakeEgress.lastGlobalPolicy.AllowOut) != 0 || len(fakeEgress.lastGlobalPolicy.DenyOut) != 0 {
+		t.Fatalf("CubeEgress policy after disable = %+v, want empty slices", fakeEgress.lastGlobalPolicy)
+	}
+	dumpDisabled, err := c.DumpGlobalEgressPolicy(context.Background())
+	if err != nil || dumpDisabled == nil || dumpDisabled.AllowOut == nil || dumpDisabled.DenyOut == nil ||
+		len(dumpDisabled.AllowOut) != 0 || len(dumpDisabled.DenyOut) != 0 {
+		t.Fatalf("DumpGlobalEgressPolicy after disable = (%+v, %v), want empty non-nil slices", dumpDisabled, err)
+	}
+}

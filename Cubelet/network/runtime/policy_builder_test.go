@@ -206,10 +206,10 @@ func TestCubeVSTapRegistrationCatchAllSkipsNameExtraction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cubeVSTapRegistration error=%v", err)
 	}
-	if opts.DNSCatchAll == nil || len(opts.DNSCatchAll.Ports) != 2 ||
-		opts.DNSCatchAll.Ports[0].Port != 80 || opts.DNSCatchAll.Ports[0].Scheme != cubevs.L7SchemeHTTP ||
-		opts.DNSCatchAll.Ports[1].Port != 443 || opts.DNSCatchAll.Ports[1].Scheme != cubevs.L7SchemeHTTPS {
-		t.Fatalf("DNSCatchAll=%+v, want explicit 80/http and 443/https", opts.DNSCatchAll)
+	if opts.L7SteerPorts == nil || len(*opts.L7SteerPorts) != 2 ||
+		(*opts.L7SteerPorts)[0] != (cubevs.L7Port{Port: 80, Scheme: cubevs.L7SchemeHTTP}) ||
+		(*opts.L7SteerPorts)[1] != (cubevs.L7Port{Port: 443, Scheme: cubevs.L7SchemeHTTPS}) {
+		t.Fatalf("L7SteerPorts=%+v, want 80/http and 443/https", opts.L7SteerPorts)
 	}
 	if opts.L7AllowOut == nil || len(*opts.L7AllowOut) != 1 || (*opts.L7AllowOut)[0].Host != specific {
 		t.Fatalf("L7AllowOut=%v, want only %s", opts.L7AllowOut, specific)
@@ -228,9 +228,9 @@ func TestCubeVSTapRegistrationCatchAllHTTPOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cubeVSTapRegistration error=%v", err)
 	}
-	if opts.DNSCatchAll == nil || len(opts.DNSCatchAll.Ports) != 1 ||
-		opts.DNSCatchAll.Ports[0].Port != 80 || opts.DNSCatchAll.Ports[0].Scheme != cubevs.L7SchemeHTTP {
-		t.Fatalf("DNSCatchAll=%+v, want port 80/http", opts.DNSCatchAll)
+	if opts.L7SteerPorts == nil || len(*opts.L7SteerPorts) != 1 ||
+		(*opts.L7SteerPorts)[0] != (cubevs.L7Port{Port: 80, Scheme: cubevs.L7SchemeHTTP}) {
+		t.Fatalf("L7SteerPorts=%+v, want port 80/http", opts.L7SteerPorts)
 	}
 	if opts.L7AllowOut != nil {
 		t.Fatalf("L7AllowOut=%v, want none", opts.L7AllowOut)
@@ -248,8 +248,10 @@ func TestCubeVSTapRegistrationCatchAllDefaultSet(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cubeVSTapRegistration error=%v", err)
 	}
-	if opts.DNSCatchAll == nil || len(opts.DNSCatchAll.Ports) != 0 {
-		t.Fatalf("DNSCatchAll=%+v, want default port set", opts.DNSCatchAll)
+	if opts.L7SteerPorts == nil || len(*opts.L7SteerPorts) != 2 ||
+		(*opts.L7SteerPorts)[0] != (cubevs.L7Port{Port: 80, Scheme: cubevs.L7SchemeHTTP}) ||
+		(*opts.L7SteerPorts)[1] != (cubevs.L7Port{Port: 443, Scheme: cubevs.L7SchemeHTTPS}) {
+		t.Fatalf("L7SteerPorts=%+v, want default {80/http, 443/https}", opts.L7SteerPorts)
 	}
 }
 
@@ -266,9 +268,9 @@ func TestCubeVSTapRegistrationCatchAllCustomPort(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cubeVSTapRegistration error=%v", err)
 	}
-	if opts.DNSCatchAll == nil || len(opts.DNSCatchAll.Ports) != 1 ||
-		opts.DNSCatchAll.Ports[0].Port != 8443 || opts.DNSCatchAll.Ports[0].Scheme != cubevs.L7SchemeHTTPS {
-		t.Fatalf("DNSCatchAll=%+v, want port 8443/https", opts.DNSCatchAll)
+	if opts.L7SteerPorts == nil || len(*opts.L7SteerPorts) != 1 ||
+		(*opts.L7SteerPorts)[0] != (cubevs.L7Port{Port: 8443, Scheme: cubevs.L7SchemeHTTPS}) {
+		t.Fatalf("L7SteerPorts=%+v, want port 8443/https", opts.L7SteerPorts)
 	}
 }
 
@@ -286,10 +288,10 @@ func TestCubeVSTapRegistrationCatchAllMergesSchemeDefaultAndCustomPort(t *testin
 	if err != nil {
 		t.Fatalf("cubeVSTapRegistration error=%v", err)
 	}
-	if opts.DNSCatchAll == nil || len(opts.DNSCatchAll.Ports) != 2 ||
-		opts.DNSCatchAll.Ports[0].Port != 80 || opts.DNSCatchAll.Ports[0].Scheme != cubevs.L7SchemeHTTP ||
-		opts.DNSCatchAll.Ports[1].Port != 8443 || opts.DNSCatchAll.Ports[1].Scheme != cubevs.L7SchemeHTTPS {
-		t.Fatalf("DNSCatchAll=%+v, want 80/http and 8443/https", opts.DNSCatchAll)
+	if opts.L7SteerPorts == nil || len(*opts.L7SteerPorts) != 2 ||
+		(*opts.L7SteerPorts)[0] != (cubevs.L7Port{Port: 80, Scheme: cubevs.L7SchemeHTTP}) ||
+		(*opts.L7SteerPorts)[1] != (cubevs.L7Port{Port: 8443, Scheme: cubevs.L7SchemeHTTPS}) {
+		t.Fatalf("L7SteerPorts=%+v, want 80/http and 8443/https", opts.L7SteerPorts)
 	}
 }
 
@@ -304,8 +306,83 @@ func TestCubeVSTapRegistrationCatchAllRejectsSchemeConflict(t *testing.T) {
 			{Name: "https", Match: &EgressRuleMatch{Host: &star, Scheme: &https, Port: &port}},
 		},
 	})
-	if err == nil || !strings.Contains(err.Error(), "scheme conflict") {
-		t.Fatalf("error=%v, want catch-all scheme conflict", err)
+	if err == nil || !strings.Contains(err.Error(), "conflicting L7 scheme") {
+		t.Fatalf("error=%v, want conflicting L7 scheme", err)
+	}
+}
+
+func TestCubeVSTapRegistrationTLSSchemeAndOptionAOverlap(t *testing.T) {
+	tlsScheme := "tls"
+	sni := "grpc.example.com"
+	p9443 := 9443
+	opts, err := cubeVSTapRegistration(&CubeNetworkConfig{
+		AllowOut: []string{"1.2.3.4", "example.com", "alt.example.com:8443:https"},
+		Rules: []*EgressRule{
+			{Name: "grpc-tls", Match: &EgressRuleMatch{SNI: &sni, Scheme: &tlsScheme, Port: &p9443}, Action: &EgressRuleAction{Allow: true}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if opts.AllowOut == nil || len(*opts.AllowOut) != 1 || (*opts.AllowOut)[0] != "1.2.3.4" {
+		t.Fatalf("AllowOut=%v, want only IP [1.2.3.4]", opts.AllowOut)
+	}
+	wantSteer := []cubevs.L7Port{
+		{Port: 80, Scheme: cubevs.L7SchemeHTTP},
+		{Port: 443, Scheme: cubevs.L7SchemeHTTPS},
+		{Port: 8443, Scheme: cubevs.L7SchemeHTTPS},
+		{Port: 9443, Scheme: cubevs.L7SchemeTLS},
+	}
+	if opts.L7SteerPorts == nil || len(*opts.L7SteerPorts) != len(wantSteer) {
+		t.Fatalf("L7SteerPorts=%+v, want %+v", opts.L7SteerPorts, wantSteer)
+	}
+	for i := range wantSteer {
+		if (*opts.L7SteerPorts)[i] != wantSteer[i] {
+			t.Fatalf("L7SteerPorts[%d]=%+v, want %+v", i, (*opts.L7SteerPorts)[i], wantSteer[i])
+		}
+	}
+
+	// Option A mutex: wildcard allow_out overlaps with specific subdomain rule on port 443.
+	https := "https"
+	p443 := 443
+	sub := "api.example.com"
+	_, err = cubeVSTapRegistration(&CubeNetworkConfig{
+		AllowOut: []string{"*.example.com"},
+		Rules: []*EgressRule{
+			{Name: "sub-rule", Match: &EgressRuleMatch{SNI: &sub, Scheme: &https, Port: &p443}},
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "overlaps") {
+		t.Fatalf("expected Option A overlap error, got %v", err)
+	}
+
+	// Disjoint port on same domain is allowed.
+	p8443 := 8443
+	if _, err := cubeVSTapRegistration(&CubeNetworkConfig{
+		AllowOut: []string{"*.example.com"},
+		Rules: []*EgressRule{
+			{Name: "sub-8443", Match: &EgressRuleMatch{SNI: &sub, Scheme: &https, Port: &p8443}},
+		},
+	}); err != nil {
+		t.Fatalf("disjoint port should be allowed, got %v", err)
+	}
+
+	// TLS without port is rejected.
+	if _, err := cubeVSTapRegistration(&CubeNetworkConfig{
+		Rules: []*EgressRule{
+			{Name: "tls-no-port", Match: &EgressRuleMatch{SNI: &sni, Scheme: &tlsScheme}},
+		},
+	}); err == nil {
+		t.Fatal("expected error for tls without explicit port")
+	}
+
+	// TLS with host is rejected.
+	if _, err := cubeVSTapRegistration(&CubeNetworkConfig{
+		Rules: []*EgressRule{
+			{Name: "tls-host", Match: &EgressRuleMatch{Host: &sni, Scheme: &tlsScheme, Port: &p9443}},
+		},
+	}); err == nil {
+		t.Fatal("expected error for tls with match.host")
 	}
 }
 

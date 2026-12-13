@@ -129,6 +129,20 @@ func (c *Client) PutPolicy(ctx context.Context, sandboxIP string, sandboxID Sand
 	return c.do(ctx, http.MethodPut, "/admin/v1/policies/"+sandboxIP, body)
 }
 
+// PutGlobalEgress pushes the node's effective global egress policy to
+// PUT /admin/v1/global-egress so CubeEgress enforces the same
+// global_allow_out / global_deny_out rules on resolved upstream IPs as CubeVS.
+func (c *Client) PutGlobalEgress(ctx context.Context, in GlobalEgressInput) error {
+	if !c.Configured() {
+		return ErrNotConfigured
+	}
+	body, err := RenderGlobalEgressPolicy(in)
+	if err != nil {
+		return err
+	}
+	return c.do(ctx, http.MethodPut, "/admin/v1/global-egress", body)
+}
+
 // DeletePolicy removes the policy for sandboxIP from CubeEgress.
 // CubeEgress's DELETE is idempotent (lua/policy.lua), so a 200 with a
 // nonexistent IP is normal — happens whenever a sandbox without rules

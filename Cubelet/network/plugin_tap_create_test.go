@@ -17,6 +17,7 @@ import (
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/internal/tomlext"
 	networkruntime "github.com/tencentcloud/CubeSandbox/Cubelet/network/runtime"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/network/runtime/cubeegress"
 	networktypes "github.com/tencentcloud/CubeSandbox/Cubelet/network/types"
 	networkstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/network"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
@@ -35,6 +36,7 @@ type fakeNetworkRuntime struct {
 
 	listTaps         []networkruntime.TapState
 	dumpPolicies     map[string]map[string]any
+	dumpGlobalEgress *cubeegress.GlobalEgressInput
 	healthErrs       []error
 	healthCalls      int
 	tapFiles         []*os.File
@@ -128,6 +130,10 @@ func (c *fakeNetworkRuntime) DumpEgressPolicies(context.Context) (map[string]map
 		return c.dumpPolicies, nil
 	}
 	return map[string]map[string]any{}, nil
+}
+
+func (c *fakeNetworkRuntime) DumpGlobalEgressPolicy(context.Context) (*cubeegress.GlobalEgressInput, error) {
+	return c.dumpGlobalEgress, nil
 }
 
 func TestTapCreateWithNetworkRuntimeCallsEnsureNetwork(t *testing.T) {
@@ -556,6 +562,10 @@ func TestRegisterHTTPExposesEgressPoliciesDumpWithBootstrapShape(t *testing.T) {
 				},
 			},
 		},
+		dumpGlobalEgress: &cubeegress.GlobalEgressInput{
+			AllowOut: []string{"10.0.0.5:443:tcp"},
+			DenyOut:  []string{"10.0.0.0/8"},
+		},
 	}
 	l := &local{networkRuntime: fakeClient}
 	handlers := map[string]http.Handler{}
@@ -575,7 +585,8 @@ func TestRegisterHTTPExposesEgressPoliciesDumpWithBootstrapShape(t *testing.T) {
 		t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
 	}
 	var resp struct {
-		Policies map[string]map[string]any `json:"policies"`
+		Policies     map[string]map[string]any     `json:"policies"`
+		GlobalEgress *cubeegress.GlobalEgressInput `json:"global_egress"`
 	}
 	if err := json.NewDecoder(recorder.Body).Decode(&resp); err != nil {
 		t.Fatalf("decode response: %v", err)
@@ -586,6 +597,10 @@ func TestRegisterHTTPExposesEgressPoliciesDumpWithBootstrapShape(t *testing.T) {
 	}
 	if policy["policy_id"] != "policy-1" {
 		t.Fatalf("policy_id=%v, want policy-1", policy["policy_id"])
+	}
+	if resp.GlobalEgress == nil || len(resp.GlobalEgress.DenyOut) != 1 || resp.GlobalEgress.DenyOut[0] != "10.0.0.0/8" ||
+		len(resp.GlobalEgress.AllowOut) != 1 || resp.GlobalEgress.AllowOut[0] != "10.0.0.5:443:tcp" {
+		t.Fatalf("global_egress=%+v, want allow=[10.0.0.5:443:tcp] deny=[10.0.0.0/8]", resp.GlobalEgress)
 	}
 }
 
@@ -915,18 +930,19 @@ func TestMergeDNSAllowOutCIDRsForL7WildcardRules(t *testing.T) {
 }
 
 // TestMergeDNSAllowOutCIDRsForPortScopedDomain: a port-scoped domain entry
-// needs DNS learning too, so the resolver is folded in for it.
+// (<domain>:<port>:http|https|tls) needs DNS resolution inside the sandbox,
+// so the resolver is folded in for it.
 func TestMergeDNSAllowOutCIDRsForPortScopedDomain(t *testing.T) {
 	block := false
 	cfg := &networkruntime.CubeNetworkConfig{
 		AllowInternetAccess: &block,
-		AllowOut:            []string{"imap.example.com:993:tcp"},
+		AllowOut:            []string{"api.example.com:8443:https"},
 	}
 	got, dnsCIDRs := mergeDNSAllowOutCIDRs(context.Background(), cfg, []string{"8.8.8.8"})
 	if len(dnsCIDRs) != 1 || dnsCIDRs[0] != "8.8.8.8/32" {
 		t.Fatalf("dnsCIDRs=%v, want [8.8.8.8/32]", dnsCIDRs)
 	}
-	wantAllowOut := []string{"imap.example.com:993:tcp", "8.8.8.8:53:udp", "8.8.8.8:53:tcp"}
+	wantAllowOut := []string{"api.example.com:8443:https", "8.8.8.8:53:udp", "8.8.8.8:53:tcp"}
 	if strings.Join(got.AllowOut, ",") != strings.Join(wantAllowOut, ",") {
 		t.Fatalf("AllowOut=%v, want %v", got.AllowOut, wantAllowOut)
 	}

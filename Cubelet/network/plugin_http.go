@@ -11,6 +11,7 @@ import (
 	"net/http"
 
 	networkruntime "github.com/tencentcloud/CubeSandbox/Cubelet/network/runtime"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/network/runtime/cubeegress"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
 )
 
@@ -100,9 +101,18 @@ func (l *local) handleDumpEgressPolicies(w http.ResponseWriter, r *http.Request)
 	if policies == nil {
 		policies = map[string]map[string]any{}
 	}
+	globalEgress, err := l.networkRuntime.DumpGlobalEgressPolicy(r.Context())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
 	resp := struct {
-		Policies map[string]map[string]any `json:"policies"`
-	}{Policies: policies}
+		Policies     map[string]map[string]any     `json:"policies"`
+		GlobalEgress *cubeegress.GlobalEgressInput `json:"global_egress,omitempty"`
+	}{
+		Policies:     policies,
+		GlobalEgress: globalEgress,
+	}
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(resp); err != nil {
 		log.G(r.Context()).Warnf("encode egress policies dump failed: %v", err)
