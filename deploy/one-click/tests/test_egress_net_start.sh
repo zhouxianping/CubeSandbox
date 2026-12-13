@@ -238,5 +238,35 @@ grep -q '^ExecStart=.*cube-egress-net-start\.sh$' "${UNIT_SRC}" \
     || fail "unit ExecStart does not point at the start wrapper"
 grep -q '^ExecStop=.*cube-egress-net-stop\.sh$' "${UNIT_SRC}" \
     || fail "unit ExecStop no longer tears the rules down"
+grep -q '^PartOf=.*cube-sandbox-cubelet\.service' "${UNIT_SRC}" \
+    || fail "unit missing PartOf=cube-sandbox-cubelet.service for cubelet restart self-heal"
+
+# --- 10: periodic self-heal reconcile service + timer wiring ------------------
+RECONCILE_SVC="${TESTS_DIR}/../systemd/cube-sandbox-cube-egress-net-reconcile.service"
+RECONCILE_TMR="${TESTS_DIR}/../systemd/cube-sandbox-cube-egress-net-reconcile.timer"
+EGRESS_SVC="${TESTS_DIR}/../systemd/cube-sandbox-cube-egress.service"
+CONTROL_TGT="${TESTS_DIR}/../systemd/cube-sandbox-control.target"
+COMPUTE_TGT="${TESTS_DIR}/../systemd/cube-sandbox-compute.target"
+
+[[ -f "${RECONCILE_SVC}" ]] || fail "missing ${RECONCILE_SVC}"
+[[ -f "${RECONCILE_TMR}" ]] || fail "missing ${RECONCILE_TMR}"
+grep -q '^Type=oneshot$' "${RECONCILE_SVC}" \
+    || fail "reconcile service must be Type=oneshot"
+grep -q '^RemainAfterExit=yes$' "${RECONCILE_SVC}" \
+    && fail "reconcile service must NOT set RemainAfterExit=yes (otherwise timer/restart cannot re-run it)"
+grep -q '^BindsTo=cube-sandbox-cube-egress-net\.service$' "${RECONCILE_SVC}" \
+    || fail "reconcile service must bind to cube-sandbox-cube-egress-net.service"
+grep -q '^ExecStart=.*cube-egress-net-start\.sh$' "${RECONCILE_SVC}" \
+    || fail "reconcile service must invoke cube-egress-net-start.sh"
+grep -q '^OnUnitActiveSec=30s$' "${RECONCILE_TMR}" \
+    || fail "reconcile timer must fire every 30s"
+grep -q '^Unit=cube-sandbox-cube-egress-net-reconcile\.service$' "${RECONCILE_TMR}" \
+    || fail "reconcile timer must trigger reconcile service"
+grep -q 'cube-sandbox-cube-egress-net-reconcile\.timer' "${CONTROL_TGT}" \
+    || fail "control.target must Wants= reconcile timer"
+grep -q 'cube-sandbox-cube-egress-net-reconcile\.timer' "${COMPUTE_TGT}" \
+    || fail "compute.target must Wants= reconcile timer"
+grep -q 'cube-sandbox-cube-egress-net-reconcile\.service' "${EGRESS_SVC}" \
+    || fail "cube-egress.service must trigger reconcile service on restart"
 
 echo "test_egress_net_start: all scenarios passed"

@@ -137,3 +137,25 @@ def test_http_command_does_not_retry_successful_response() -> None:
     assert result.returncode == 0
     assert result.stdout == "STATUS:200\nmissing header\n"
     assert request_count == [1]
+
+
+def test_assert_http_blocked_accepts_403_and_tls_error_and_rejects_200() -> None:
+    from types import SimpleNamespace
+
+    from framework.l7_egress import assert_http_blocked, is_mitm_ca_issuer
+
+    ok_403 = SimpleNamespace(exit_code=0, stdout="STATUS:403\nforbidden\n", stderr="")
+    assert_http_blocked(ok_403, "403-deny")
+
+    ok_tls_reject = SimpleNamespace(
+        exit_code=0, stdout="ERROR:SSLError:[SSL: TLSV1_ALERT_INTERNAL_ERROR]\n", stderr=""
+    )
+    assert_http_blocked(ok_tls_reject, "tls-precheck-reject")
+
+    bad_200 = SimpleNamespace(exit_code=0, stdout="STATUS:200\nok\n", stderr="")
+    with pytest.raises(AssertionError):
+        assert_http_blocked(bad_200, "unexpected-200")
+
+    assert is_mitm_ca_issuer("issuer=CN = CubeSandbox Egress MITM CA")
+    assert is_mitm_ca_issuer("issuer=O=Tencent, CN=Cube Sandbox Egress CA")
+    assert not is_mitm_ca_issuer("issuer=C = US, O = DigiCert Inc, CN = DigiCert Global G2 TLS RSA SHA256 2020 CA1")

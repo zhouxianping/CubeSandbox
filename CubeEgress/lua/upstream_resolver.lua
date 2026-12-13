@@ -189,8 +189,24 @@ local function build_default_global_policy()
     return compile_global_policy({}, deny_strs)
 end
 
+local function is_stream_subsystem()
+    return ngx and ngx.config and ngx.config.subsystem == "stream"
+end
+
+local function get_meta_dict()
+    if not (ngx and ngx.shared) then return nil end
+    local name = is_stream_subsystem() and ("stream_" .. META_DICT) or META_DICT
+    return ngx.shared[name]
+end
+
+local function get_dns_cache_dict()
+    if not (ngx and ngx.shared) then return nil end
+    local name = is_stream_subsystem() and ("stream_" .. DNS_CACHE_DICT) or DNS_CACHE_DICT
+    return ngx.shared[name]
+end
+
 local function load_compiled_global_policy()
-    local dict = ngx and ngx.shared and ngx.shared[META_DICT]
+    local dict = get_meta_dict()
     if dict then
         local gen = dict:get(GLOBAL_GEN_KEY) or 0
         if cached_compiled and cached_gen == gen then
@@ -263,7 +279,7 @@ function _M.set_global_egress(spec)
         allow_out = spec.allow_out or {},
         deny_out  = spec.deny_out  or {},
     }
-    local dict = ngx and ngx.shared and ngx.shared[META_DICT]
+    local dict = get_meta_dict()
     if dict then
         local enc, eerr = cjson.encode(normalized)
         if not enc then
@@ -287,7 +303,7 @@ function _M.set_global_egress(spec)
 end
 
 function _M.get_global_egress()
-    local dict = ngx and ngx.shared and ngx.shared[META_DICT]
+    local dict = get_meta_dict()
     local obj
     if dict then
         local raw = dict:get(GLOBAL_POLICY_KEY)
@@ -387,7 +403,7 @@ local function get_nameservers()
 end
 
 local function dns_cache_get(domain)
-    local dict = ngx and ngx.shared and ngx.shared[DNS_CACHE_DICT]
+    local dict = get_dns_cache_dict()
     if not dict then return nil end
     local raw = dict:get(domain)
     if not raw then return nil end
@@ -399,7 +415,7 @@ local function dns_cache_get(domain)
 end
 
 local function dns_cache_set(domain, ips, ttl)
-    local dict = ngx and ngx.shared and ngx.shared[DNS_CACHE_DICT]
+    local dict = get_dns_cache_dict()
     if not dict then return end
     local clamped = tonumber(ttl) or MIN_TTL_SEC
     if clamped < MIN_TTL_SEC then clamped = MIN_TTL_SEC end
@@ -470,9 +486,12 @@ function _M.resolve_and_check(target_host, dst_ip, dst_port, resolve_fn)
     if type(target_host) ~= "string" or target_host == "" then
         return nil, "missing_upstream_host", 403
     end
+    if string.find(target_host, "[%s%c]") then
+        return nil, "invalid_upstream_host", 403
+    end
     local host = string.lower(string.gsub(target_host, "%.$", ""))
-    if host == "" then
-        return nil, "missing_upstream_host", 403
+    if host == "" or string.sub(host, -1) == "." then
+        return nil, "invalid_upstream_host", 403
     end
 
     if is_ip_literal(host) then

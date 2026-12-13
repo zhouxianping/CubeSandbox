@@ -298,17 +298,61 @@ if grep -q -- "-t mangle -A PREROUTING -j ${CHAIN}" "${CALLS}"; then
 fi
 unset -f iptables
 
+# Verify install_forward_drop installs filter/FORWARD -i cube-dev -j DROP
+# idempotently and main down preserves it (fail-closed across restarts).
+FWD_STATE="$(mktemp)"
+trap 'rm -f "${CALLS}" "${IPT_STATE}" "${JUMP_STATE}" "${FWD_STATE}"' EXIT
+iptables() {
+    printf '%s\n' "$*" >> "${CALLS}"
+    local table="$2" op="$3" target="$4"
+    shift 4
+    local rest="$*"
+    if [[ "${table}" == "filter" && "${target}" == "FORWARD" ]]; then
+        case "${op}" in
+            -C) grep -qF -- "${rest}" "${FWD_STATE}" && return 0 || return 1 ;;
+            -I) printf '%s\n' "${rest}" >> "${FWD_STATE}"; return 0 ;;
+            -D) grep -vF -- "${rest}" "${FWD_STATE}" > "${FWD_STATE}.new" || true
+                mv "${FWD_STATE}.new" "${FWD_STATE}"; return 0 ;;
+        esac
+    fi
+    return 0
+}
+: > "${CALLS}"; : > "${FWD_STATE}"
+install_forward_drop
+grep -qF -- "-i ${INGRESS_IFACE} -j DROP" "${FWD_STATE}"
+grep -q -- "-t filter -I FORWARD -i ${INGRESS_IFACE} -j DROP" "${CALLS}"
+# Second call is idempotent (no duplicate -I).
+: > "${CALLS}"
+install_forward_drop
+if grep -q -- "-t filter -I FORWARD" "${CALLS}"; then
+    echo "install_forward_drop inserted duplicate FORWARD DROP rule" >&2
+    exit 1
+fi
+# down must NOT delete the filter/FORWARD fail-closed guard.
+: > "${CALLS}"
+require_root() { :; }
+remove_chain() { :; }
+remove_routing() { :; }
+main down
+grep -qF -- "-i ${INGRESS_IFACE} -j DROP" "${FWD_STATE}"
+if grep -q -- "-t filter -D FORWARD" "${CALLS}"; then
+    echo "main down removed filter/FORWARD fail-closed drop rule" >&2
+    exit 1
+fi
+unset -f iptables
+
 # Verify migration ordering without touching the host network.
 : > "${CALLS}"
 require_root() { :; }
 require_iface() { :; }
 require_modules() { :; }
+install_forward_drop() { echo install_forward_drop >> "${CALLS}"; }
 install_chain() { echo install_chain >> "${CALLS}"; }
 install_routing() { echo install_routing >> "${CALLS}"; }
 remove_legacy_dport_routing() { echo remove_legacy >> "${CALLS}"; }
 show_status() { echo show_status >> "${CALLS}"; }
 main up
-EXPECTED=$'install_chain\ninstall_routing\nremove_legacy\nshow_status'
+EXPECTED=$'install_forward_drop\ninstall_chain\ninstall_routing\nremove_legacy\nshow_status'
 [[ "$(<"${CALLS}")" == "${EXPECTED}" ]]
 
 # --- marks validation compares arithmetically, not as strings ----------------

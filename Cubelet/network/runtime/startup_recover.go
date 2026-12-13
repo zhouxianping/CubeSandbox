@@ -72,15 +72,15 @@ func (s *NetworkController) recover() error {
 	return nil
 }
 
-// runStaleNetPolicyMapGC deletes allow_out_v2 / deny_out / dns_allow outer keys
+// runStaleNetPolicyMapGC deletes allow_out_v3 / deny_out outer keys
 // for ifindexes that are not in the live TAP set / pool. Normal TAP teardown
-// removes these keys, so the healthy startup path only scans the three outer
+// removes these keys, so the healthy startup path only scans the outer
 // maps and deletes nothing. Cleanup can be slow when failed/bypassed teardown
 // has left thousands of stale inners; that exceptional recovery work runs
 // synchronously during controller startup.
 //
 // startControllerRuntime invokes this after recover has registered every live
-// TAP, but before the DNS reaper, background pool warmup, and request handling
+// TAP, but before background pool warmup and request handling
 // can create or use another TAP lifecycle. The stillPresent/onConflict callbacks
 // remain as defensive checks for host-netdev changes outside this controller.
 func (s *NetworkController) runStaleNetPolicyMapGC() {

@@ -1,0 +1,14 @@
+[Unit]
+Description=Periodic self-heal for Cube Sandbox cube-egress host network rules
+After=cube-sandbox-cube-egress-net.service
+PartOf=cube-sandbox-control.target cube-sandbox-compute.target cube-sandbox-cube-egress-net.service
+ConditionPathExists=/usr/local/services/cubetoolbox/.one-click.env
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=30s
+AccuracySec=5s
+Unit=cube-sandbox-cube-egress-net-reconcile.service
+
+[Install]
+WantedBy=cube-sandbox-control.target cube-sandbox-compute.target

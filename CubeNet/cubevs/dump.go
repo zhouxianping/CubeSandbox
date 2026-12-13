@@ -126,9 +126,8 @@ type PolicyEntryDump struct {
 	L3Allowed   bool   `json:"l3_allowed"`
 	Flags       uint8  `json:"flags"`
 	Static      bool   `json:"static"`
-	// L7 port tuples inherited from a matched dns_allow_value at DNS-learn
-	// time (or attached directly to an L7 IP/CIDR rule). Empty when the
-	// datapath falls back to the default {80/http, 443/https} port set.
+	// Legacy L7 port tuples preserved for older allow_out_v3 dumps; static
+	// per-sandbox port steering now lives in mvm_meta.l7_ports.
 	PortCount uint8             `json:"port_count"`
 	Ports     []L7PortEntryDump `json:"ports,omitempty"`
 }

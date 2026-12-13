@@ -15,7 +15,6 @@ from __future__ import annotations
 import os
 
 import pytest
-
 from framework.assertions import assert_command_ok
 from framework.capabilities import (
     NETWORK_ALLOW_DENY,
@@ -23,6 +22,12 @@ from framework.capabilities import (
     NETWORK_DYNAMIC_UPDATE,
     PAUSE_RESUME,
     ROLLBACK_CLONE,
+)
+from framework.l7_egress import (
+    L7_HTTP_TIMEOUT,
+    assert_http_blocked,
+    http_json_command,
+    l7_command_timeout,
 )
 from framework.lifecycle import (
     wait_until_data_plane_ready,
@@ -51,7 +56,49 @@ pytestmark = [
 
 
 DNS_LEARN_DOMAIN = os.environ.get("SDK_E2E_DNS_ALLOW_DOMAIN", "example.com")
+DNS_ALTERNATE_DOMAIN = os.environ.get("SDK_E2E_DNS_ALLOW_ALTERNATE_DOMAIN", "example.org")
 DNS_LEARN_PORT = int(os.environ.get("SDK_E2E_DNS_ALLOW_TCP_PORT", "443"))
+
+
+def _domain_url(host: str, port: int = DNS_LEARN_PORT) -> str:
+    scheme = "http" if port == 80 else "https"
+    default_port = 80 if scheme == "http" else 443
+    return f"{scheme}://{host}/" if port == default_port else f"{scheme}://{host}:{port}/"
+
+
+def _assert_domain_https_reachable(sdk_sandbox, sdk_e2e_config, host: str) -> None:
+    timeout = max(sdk_e2e_config.network_probe_timeout, L7_HTTP_TIMEOUT)
+    result = sdk_sandbox.run_command(
+        http_json_command(
+            _domain_url(host),
+            headers={"User-Agent": "curl/8.0"},
+            timeout=timeout,
+            attempts=3,
+        ),
+        timeout=l7_command_timeout(sdk_e2e_config.command_timeout, request_timeout=timeout),
+    )
+    assert_command_ok(result)
+    first_line = result.stdout.splitlines()[0] if result.stdout else ""
+    assert first_line.startswith("STATUS:"), (
+        f"HTTPS request to {host} should succeed; "
+        f"stdout={result.stdout[:300]!r} stderr={result.stderr[:200]!r}"
+    )
+    status = int(first_line.split(":", 1)[1])
+    assert status != 403 and status < 500, (
+        f"HTTPS request to {host} returned unexpected status {status}; "
+        f"stdout={result.stdout[:300]!r}"
+    )
+
+
+def _assert_domain_https_blocked(sdk_sandbox, sdk_e2e_config, host: str) -> None:
+    timeout = max(sdk_e2e_config.network_probe_timeout, L7_HTTP_TIMEOUT)
+    result = sdk_sandbox.run_command(
+        http_json_command(_domain_url(host), timeout=timeout, attempts=1),
+        timeout=l7_command_timeout(
+            sdk_e2e_config.command_timeout, request_timeout=timeout, attempts=1
+        ),
+    )
+    assert_http_blocked(result, _domain_url(host))
 
 
 def probe(sdk_sandbox, sdk_e2e_config, target: str, port: int | None = None):
@@ -62,47 +109,6 @@ def probe(sdk_sandbox, sdk_e2e_config, target: str, port: int | None = None):
         tcp_probe_command(target, **kwargs),
         timeout=sdk_e2e_config.command_timeout,
     )
-
-
-def resolve_first_ipv4(sdk_sandbox, sdk_e2e_config, host: str) -> str:
-    """Resolve *host* inside the guest and return its first IPv4 address.
-
-    Skips rather than fails when resolution does not settle: an unreachable
-    resolver is an environment problem, and the case that follows can say
-    nothing about policy without a concrete address to aim at.
-    """
-    result = sdk_sandbox.run_command(
-        "python3 - <<'PY'\n"
-        "import socket, time\n"
-        f"host = {host!r}\n"
-        "for attempt in range(3):\n"
-        "    try:\n"
-        "        infos = socket.getaddrinfo(host, None, family=socket.AF_INET)\n"
-        "        print('RESOLVED:' + infos[0][4][0])\n"
-        "        break\n"
-        "    except Exception as exc:\n"
-        "        if attempt == 2:\n"
-        "            print(f'RESOLVE:ERROR:{type(exc).__name__}:{exc}')\n"
-        "        else:\n"
-        "            time.sleep(min(2 ** attempt, 5))\n"
-        "PY",
-        timeout=sdk_e2e_config.command_timeout,
-    )
-    assert_command_ok(result)
-    line = next(
-        (
-            ln.strip()
-            for ln in result.stdout.splitlines()
-            if ln.strip().startswith("RESOLVED:")
-        ),
-        "",
-    )
-    if not line:
-        pytest.skip(
-            f"could not resolve {host} inside the sandbox, so there is no learned "
-            f"address to revoke; stdout={result.stdout!r}"
-        )
-    return line.split(":", 1)[1]
 
 
 @pytest.mark.requires_capability(NETWORK_ALLOW_DENY)
@@ -262,33 +268,34 @@ def test_update_keeps_dns_working_for_domain_policy(sdk_sandbox, sdk_e2e_config)
     },
 )
 def test_update_revokes_addresses_a_domain_rule_taught(sdk_sandbox, sdk_e2e_config):
-    """Dropping a domain rule must retire the addresses DNS learned under it.
+    """Updating domain allow_out immediately revokes dropped domains in CubeEgress and CubeVS.
 
-    The probe deliberately aims at the resolved IP rather than the domain. A
-    domain rule installs allow entries for whatever its A records resolve to,
-    and those entries carry the record's TTL — floored at 300s. So re-resolving
-    would prove nothing: the domain is gone from the allow list either way. Only
-    a direct connect to the address it taught can tell "revoked now" from
-    "revoked in five minutes", which is what this behaviour is about.
+    First swaps the allowed domain to a different domain (keeping TCP/443
+    steered to CubeEgress so the revocation is proven at CubeEgress's live
+    policy store), then clears all domains and confirms port steering is
+    removed as well.
     """
-    learned_ip = resolve_first_ipv4(sdk_sandbox, sdk_e2e_config, DNS_LEARN_DOMAIN)
+    _assert_domain_https_reachable(sdk_sandbox, sdk_e2e_config, DNS_LEARN_DOMAIN)
 
-    assert_tcp_reachable(
-        probe(sdk_sandbox, sdk_e2e_config, learned_ip, DNS_LEARN_PORT),
-        learned_ip,
-        DNS_LEARN_PORT,
+    # Swap to a different domain so port 443 remains steered while the old
+    # domain is dropped from CubeEgress's policy store.
+    sdk_sandbox.update_network(
+        network={
+            "allow_out": [DNS_ALTERNATE_DOMAIN],
+            "deny_out": ["0.0.0.0/0"],
+            "allow_internet_access": False,
+        }
     )
 
-    # Replace the policy with one that no longer names the domain.
+    _assert_domain_https_blocked(sdk_sandbox, sdk_e2e_config, DNS_LEARN_DOMAIN)
+    _assert_domain_https_reachable(sdk_sandbox, sdk_e2e_config, DNS_ALTERNATE_DOMAIN)
+
+    # Drop all domains: CubeVS removes port 443 steering and blocks at L4.
     sdk_sandbox.update_network(
         network={"deny_out": ["0.0.0.0/0"], "allow_internet_access": False}
     )
 
-    assert_tcp_blocked(
-        probe(sdk_sandbox, sdk_e2e_config, learned_ip, DNS_LEARN_PORT),
-        learned_ip,
-        DNS_LEARN_PORT,
-    )
+    _assert_domain_https_blocked(sdk_sandbox, sdk_e2e_config, DNS_ALTERNATE_DOMAIN)
 
 
 @pytest.mark.requires_capability(NETWORK_ALLOW_DENY)
@@ -304,21 +311,10 @@ def test_update_keeps_addresses_a_surviving_domain_rule_taught(
     sdk_sandbox,
     sdk_e2e_config,
 ):
-    """The other half: an update that keeps the domain must keep its addresses.
+    """An update that keeps a domain rule preserves HTTPS reachability to that domain."""
+    _assert_domain_https_reachable(sdk_sandbox, sdk_e2e_config, DNS_LEARN_DOMAIN)
 
-    Without this, a revocation that simply dropped every learned address on any
-    update would pass the case above — and every domain-based sandbox would lose
-    connectivity for a full TTL after an unrelated policy change.
-    """
-    learned_ip = resolve_first_ipv4(sdk_sandbox, sdk_e2e_config, DNS_LEARN_DOMAIN)
-
-    assert_tcp_reachable(
-        probe(sdk_sandbox, sdk_e2e_config, learned_ip, DNS_LEARN_PORT),
-        learned_ip,
-        DNS_LEARN_PORT,
-    )
-
-    # Still names the domain; only widens the policy with an unrelated target.
+    # Still names the domain; only widens the policy with an unrelated IP target.
     sdk_sandbox.update_network(
         network={
             "allow_out": [DNS_LEARN_DOMAIN, ALTERNATE_TCP_TARGET_IP],
@@ -327,11 +323,7 @@ def test_update_keeps_addresses_a_surviving_domain_rule_taught(
         }
     )
 
-    assert_tcp_reachable(
-        probe(sdk_sandbox, sdk_e2e_config, learned_ip, DNS_LEARN_PORT),
-        learned_ip,
-        DNS_LEARN_PORT,
-    )
+    _assert_domain_https_reachable(sdk_sandbox, sdk_e2e_config, DNS_LEARN_DOMAIN)
 
 
 @pytest.mark.requires_capability(NETWORK_ALLOW_DENY)

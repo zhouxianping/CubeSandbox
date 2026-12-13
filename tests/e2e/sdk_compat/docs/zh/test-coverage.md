@@ -127,14 +127,27 @@ pytest --run-e2e -m "lifecycle and slow"
   不是 network runtime 的 state file；
 - 反复更新可收敛，守住增量 map diff 不漏删、不重复删。
 
-`cases/network/test_l7_catch_all.py` 覆盖 `"*"` L7 规则
+`cases/network/test_l7_catch_all.py` 覆盖静态端口牵引下的 `"*"` L7 规则
 （`network_l7_egress` + `network_dns_allow`，仅 CubeSandbox）：
 
-- 沙箱里解析出的名字可以访问 80 和 443，HTTPS 响应由 catch-all 放行；
-- 该名字上另一个本来开放的端口仍然不通；
-- 没有做过 DNS 查询的公网 IP 不通；
+- 端口 80 和 443 被静态牵引至 CubeEgress，HTTP/HTTPS 请求由 catch-all 放行；
+- 该名字上另一个本来开放的非牵引端口在 L4 层保持阻断；
+- 公网 IP 的非牵引端口在 L4 层保持阻断；
 - 针对单个名字的规则先于 catch-all 生效；
 - 创建带凭证注入的 catch-all 规则会被接受。
+
+`cases/network/test_l7_static_port_steer.py` 覆盖静态每沙箱端口牵引、`scheme="tls"`
+SNI 透传以及跨规则校验不变量（`network_l7_egress` + `network_l7_custom_port`，
+仅 CubeSandbox）：
+
+- `scheme="tls"` 将配置的 TCP 端口牵引至 CubeEgress `:8444` 透传（不终止 TLS，
+  上游证书签发者为真实 CA 而非 CubeEgress MITM CA），在 stream preread 阶段阻断
+  未匹配 SNI，非牵引端口在 L4 层保持阻断；
+- 创建时拒绝非法 `scheme="tls"` 规则（缺少 `port`，或包含禁止的 `host`/`method`/
+  `path`/`action.inject`）；
+- 创建时拒绝同沙箱同端口 scheme 冲突、超过每沙箱 8 个牵引端口上限、同端口
+  `allow_out` 域名与 `rules` 重叠（Option A 互斥），以及未配合 deny-all 兜底的
+  域名或 `rules` 策略。
 
 存量连接相关用例使用 `framework/network_probe.py` 里的 guest 侧 holder，它会
 刻意持续向对端发包：被撤销的流是在 guest 下一次发包时才被重判的，光挂着一个

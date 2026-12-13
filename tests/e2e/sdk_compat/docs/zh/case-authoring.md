@@ -311,7 +311,7 @@ finally:
 | Capability | 覆盖 |
 | --- | --- |
 | `network_allow_deny` / `network_public_access` | IP allow/deny、`allow_internet_access`、restrict public traffic |
-| `network_dns_allow` | 域名 `allow_out` + DNS 学习、`*.` 通配 |
+| `network_dns_allow` | 域名 `allow_out`（静态端口牵引至 CubeEgress）、`*.` 通配 |
 | `network_always_denied` | 默认拒绝 link-local / 私网 CIDR |
 | `network_l7_egress` | CubeEgress inject / first-match / deny / TLS MITM / SNI·host |
 | `network_mask_request_host` | `mask_request_host` 改写 |

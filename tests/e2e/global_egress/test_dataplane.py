@@ -82,7 +82,9 @@ class _OkHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(b"ok")
+        marker = self.headers.get("X-Cube-GE-Probe", "")
+        body = f"ok:{marker}" if marker else "ok"
+        self.wfile.write(body.encode("utf-8"))
 
     def log_message(self, *_args: object) -> None:
         pass
@@ -268,3 +270,95 @@ def test_auto_allow_default_dns_preserves_sandbox_resolution(
     if not out:
         pytest.skip("DNS lookup returned empty output (air-gapped environment?)")
     ipaddress.IPv4Address(out)
+
+
+def _http_probe(url: str, timeout: int = 8) -> str:
+    return (
+        "python3 - <<'PY'\n"
+        "import urllib.error, urllib.request\n"
+        f"url = {url!r}\n"
+        f"timeout = {timeout!r}\n"
+        "try:\n"
+        "    with urllib.request.urlopen(url, timeout=timeout) as resp:\n"
+        "        body = resp.read().decode('utf-8', errors='replace')\n"
+        "        print(f'STATUS:{resp.status}:{body}')\n"
+        "except urllib.error.HTTPError as exc:\n"
+        "    print(f'STATUS:{exc.code}:')\n"
+        "except Exception as exc:\n"
+        "    print(f'ERROR:{type(exc).__name__}:{exc}')\n"
+        "PY"
+    )
+
+
+def test_global_deny_enforced_by_cubeegress_and_hot_reloaded(
+    ops, sandboxes, e2e_config, restore_global_egress
+) -> None:
+    """Verify CubeEgress L7 path honors synced global_egress deny and hot-reloaded allow exemptions.
+
+    Uses a sandbox L7 HTTP rule with credential injection targeting the node-local
+    HTTP listener so traffic is statically steered through CubeEgress (:8080):
+    1. Under default global_egress (RFC 6890 + auto_deny_node_local), the request
+       is blocked despite the sandbox L7 allow rule.
+    2. Adding ``<node_ip>/32:<port>:tcp`` to global_allow_out hot-reloads both
+       CubeVS and CubeEgress; the request returns HTTP 200 carrying the injected
+       header (proving it traversed CubeEgress).
+    3. Removing the exemption immediately blocks the request again.
+    """
+    node_ip = _detect_local_node_ipv4()
+    if not node_ip:
+        pytest.skip(
+            "requires running on a compute node with cube-dev (or set SDK_E2E_NODE_IP) "
+            "so the test can bind a deterministic local HTTP listener"
+        )
+
+    view = ops.apply_defaults()
+    ops.wait_converged(view["revision"], timeout=e2e_config.converge_timeout)
+
+    marker = "cube-ge-l7-marker"
+    with _local_tcp_listener() as http_port:
+        sb = sandboxes.create(
+            allow_internet_access=False,
+            network={
+                "rules": [
+                    {
+                        "name": "allow_node_http_l7",
+                        "match": {"scheme": "http", "host": node_ip, "port": http_port},
+                        "action": {
+                            "allow": True,
+                            "inject": [{"header": "X-Cube-GE-Probe", "secret": marker}],
+                        },
+                    }
+                ]
+            },
+        )
+        url = f"http://{node_ip}:{http_port}/"
+
+        # 1. Blocked by default global_egress (CubeVS drop/RST or CubeEgress 403).
+        blocked = _run_cmd(sb, _http_probe(url, e2e_config.probe_timeout))
+        assert blocked.startswith(("ERROR:", "STATUS:403:")), (
+            f"expected CubeEgress L7 request to {url} blocked under default global_egress, "
+            f"got {blocked!r}"
+        )
+
+        # 2. Hot-reload global_allow_out exemption -> traverses CubeEgress with injected header.
+        target = f"{node_ip}/32:{http_port}:tcp"
+        updated = ops.update_policy(lambda s: s["allow_out"].append(target))
+        ops.wait_converged(updated["revision"], timeout=e2e_config.converge_timeout)
+
+        allowed = _run_cmd(sb, _http_probe(url, e2e_config.probe_timeout))
+        assert allowed == f"STATUS:200:ok:{marker}", (
+            f"expected HTTP 200 with CubeEgress injected marker after global_allow_out "
+            f"hot-reload, got {allowed!r}"
+        )
+
+        # 3. Remove exemption -> blocked again immediately.
+        revoked = ops.update_policy(
+            lambda s: s["allow_out"].remove(target) if target in s["allow_out"] else None
+        )
+        ops.wait_converged(revoked["revision"], timeout=e2e_config.converge_timeout)
+
+        blocked_again = _run_cmd(sb, _http_probe(url, e2e_config.probe_timeout))
+        assert blocked_again.startswith(("ERROR:", "STATUS:403:")), (
+            f"expected {url} blocked again after removing global_allow_out exemption, "
+            f"got {blocked_again!r}"
+        )

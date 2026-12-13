@@ -7,6 +7,8 @@ package systemnet
 import (
 	"errors"
 	"net"
+	"os/exec"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -671,4 +673,65 @@ func TestGetHostDeviceMultipleAddrs(t *testing.T) {
 		"multi-address NIC must select the primary address rather than fail with 'not unique'")
 	assert.Equal(t, net.CIDRMask(24, 32), net.IPMask(dev.IPMask),
 		"IPMask must come from the selected address entry")
+}
+
+func TestEnsureCubeDevForwardDropInstallsAtHeadWhenMissing(t *testing.T) {
+	origExec := execCommand
+	t.Cleanup(func() { execCommand = origExec })
+
+	var calls [][]string
+	execCommand = func(name string, args ...string) *exec.Cmd {
+		calls = append(calls, append([]string{name}, args...))
+		// First call is -C (rule missing -> exit 1); second is -I (succeeds).
+		if len(calls) == 1 {
+			return exec.Command("sh", "-c", "exit 1")
+		}
+		return exec.Command("sh", "-c", "exit 0")
+	}
+
+	err := EnsureCubeDevForwardDrop(&CubeDev{Index: 7, Name: "cube-dev"})
+	require.NoError(t, err)
+	require.Len(t, calls, 2)
+	assert.Equal(t, []string{"iptables", "-t", "filter", "-C", "FORWARD", "-i", "cube-dev", "-j", "DROP"}, calls[0])
+	assert.Equal(t, []string{"iptables", "-t", "filter", "-I", "FORWARD", "-i", "cube-dev", "-j", "DROP"}, calls[1])
+}
+
+func TestEnsureCubeDevForwardDropIsIdempotentWhenPresent(t *testing.T) {
+	origExec := execCommand
+	t.Cleanup(func() { execCommand = origExec })
+
+	var calls [][]string
+	execCommand = func(name string, args ...string) *exec.Cmd {
+		calls = append(calls, append([]string{name}, args...))
+		return exec.Command("sh", "-c", "exit 0")
+	}
+
+	err := EnsureCubeDevForwardDrop(&CubeDev{Index: 7, Name: "cube-dev"})
+	require.NoError(t, err)
+	require.Len(t, calls, 1)
+	assert.Equal(t, []string{"iptables", "-t", "filter", "-C", "FORWARD", "-i", "cube-dev", "-j", "DROP"}, calls[0])
+}
+
+func TestEnsureCubeDevForwardDropFailsClosedOnErrorAndNilDev(t *testing.T) {
+	origExec := execCommand
+	t.Cleanup(func() { execCommand = origExec })
+
+	invoked := false
+	execCommand = func(name string, args ...string) *exec.Cmd {
+		invoked = true
+		return exec.Command("sh", "-c", "echo 'permission denied' >&2; exit 1")
+	}
+
+	err := EnsureCubeDevForwardDrop(nil)
+	require.Error(t, err)
+	assert.False(t, invoked, "nil dev must fail before invoking iptables")
+
+	err = EnsureCubeDevForwardDrop(&CubeDev{Index: 7, Name: ""})
+	require.Error(t, err)
+	assert.False(t, invoked, "empty dev name must fail before invoking iptables")
+
+	err = EnsureCubeDevForwardDrop(&CubeDev{Index: 7, Name: "cube-dev"})
+	require.Error(t, err)
+	assert.True(t, invoked)
+	assert.True(t, strings.Contains(err.Error(), "permission denied"), "unexpected error: %v", err)
 }

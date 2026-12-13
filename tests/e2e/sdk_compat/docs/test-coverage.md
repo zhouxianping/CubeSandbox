@@ -205,15 +205,30 @@ policies after an SDK pause + connect resume:
 - restricted public access still requires a traffic access token after resume
   (CubeProxy HostIP rewrite path).
 
-`cases/network/test_l7_catch_all.py` covers a `"*"` L7 rule
-(`network_l7_egress` + `network_dns_allow`, CubeSandbox only):
+`cases/network/test_l7_catch_all.py` covers a `"*"` L7 rule under static port
+steering (`network_l7_egress` + `network_dns_allow`, CubeSandbox only):
 
-- a name resolved inside the sandbox can use ports 80 and 443, and the HTTPS
-  response is allowed by the catch-all;
-- another open port on that name stays closed;
-- a public IP that was never looked up stays closed;
+- ports 80 and 443 are statically steered to CubeEgress and allowed by the
+  catch-all for HTTP/HTTPS hosts;
+- another open port on that name stays closed at L4;
+- non-steered ports on a public IP stay closed at L4;
 - a rule for one name is applied before the catch-all;
 - creating a catch-all rule that injects credentials is accepted.
+
+`cases/network/test_l7_static_port_steer.py` covers static per-sandbox port
+steering, `scheme="tls"` SNI passthrough, and cross-rule validation invariants
+(`network_l7_egress` + `network_l7_custom_port`, CubeSandbox only):
+
+- `scheme="tls"` steers the configured TCP port to CubeEgress `:8444` without
+  TLS MITM (peer leaf issuer is the real upstream CA, not the CubeEgress CA),
+  blocks unmatched SNIs at stream preread, and leaves non-steered ports closed
+  at L4;
+- create-time rejection of invalid `scheme="tls"` shapes (missing `port`, or
+  forbidden `host` / `method` / `path` / `action.inject`);
+- create-time rejection of conflicting schemes on the same sandbox port,
+  exceeding 8 steered ports per sandbox, `allow_out` domain vs `rules` overlap
+  on the same port (Option A mutex), and domain/`rules` policies without a
+  deny-all fallback.
 
 Shared TCP / public-access probe helpers live in
 `framework/network_probe.py`.

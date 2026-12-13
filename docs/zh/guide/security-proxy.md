@@ -27,34 +27,39 @@ nginx 仍可能切换为隧道。切换后的流量不会再经过 L7 规则检�
 
 ## 拦截链路
 
-CubeEgress 是一个 host-network 容器，在面向沙箱的 IP 上 bind 两个
-TPROXY listener —— 8080 上的 HTTP listener 和 8443 上的 HTTPS
-listener。哪些流量进哪个 listener，由每条规则声明的 port/scheme
-映射决定（见[自定义 L7 端口](#自定义-l7-端口)），而不再绑定固定的
-目的端口：
+CubeEgress 是一个 host-network 容器，在面向沙箱的 IP 上 bind 三个
+TPROXY listener —— `:8080` 上的 HTTP listener、`:8443` 上的 HTTPS
+MITM listener，以及 `:8444` 上的 TLS SNI 透传 stream listener。哪些
+流量进哪个 listener，由沙箱的静态 `mvm_meta.l7_ports` 表决定（每沙箱
+最多 8 个不同的 `(port, scheme)` 组合；见
+[自定义 L7 端口与 TLS 透传](#自定义-l7-端口与-tls-透传)）：
 
 ```
-sandbox ──→ cube-dev (主机网卡)
+sandbox ──→ cube-dev (主机网卡; filter/FORWARD -i cube-dev -j DROP)
               │
-              ├─ eBPF (mvmtap) 按 allow_out_v3 里的 (host, port)→scheme
-              │     映射,在出方向 SYN 上打 skb->mark (HTTP 或 HTTPS)
+              ├─ eBPF (mvmtap) 按 mvm_meta.l7_ports 匹配出方向 TCP 目的端口
+              │     并打上 skb->mark (HTTP 0xCE010000 / HTTPS 0xCE020000 / TLS 0xCE030000)
               │
               ├─ iptables mangle/PREROUTING -m mark -j TPROXY
               │     HTTP mark  → 192.168.0.1:8080  (HTTP)
-              │     HTTPS mark → 192.168.0.1:8443  (HTTPS)
+              │     HTTPS mark → 192.168.0.1:8443  (HTTPS MITM)
+              │     TLS mark   → 192.168.0.1:8444  (TLS SNI 透传)
               │
               ▼
         CubeEgress (OpenResty + lua)
               │
-              ├─ ssl_certificate_by_lua → 按客户端 SNI 现场签发
-              │                            一张 leaf 证书,签名链根
-              │                            是 CubeEgress 的 root CA
-              │                            (在模板构建时已被烘进
-              │                            沙箱 rootfs 的系统 CA)
+              ├─ :8443 ssl_certificate_by_lua → 签发证书前预检 TLS SNI,
+              │                            通过后按 SNI 现场签发 leaf 证书
+              │                            (根证书为 CubeEgress root CA)
               │
-              ├─ access_by_lua → 匹配 L7 规则,放行 / 拒绝 / 注入
+              ├─ :8080/:8443 access_by_lua → 强制校验 Host == SNI、拦截
+              │                            歧义路径、匹配 L7 规则并注入凭证
               │
-              └─ proxy_pass → 原始目的 IP (依赖 IP_TRANSPARENT 保留)
+              ├─ :8444 preread_by_lua → 读取 ClientHello SNI,匹配
+              │                            scheme="tls" 规则并原样透传(无 MITM)
+              │
+              └─ upstream_resolver → 独立解析上游 DNS (不信任沙箱原始目的 IP)
+                              并按同步的 global_egress 策略校验解析结果
 ```
 
 由于 leaf 证书的链路能被沙箱系统 CA 信任，工作负载的 TLS 客户端
@@ -84,7 +89,7 @@ rules = [
     ),
 ]
 
-with Sandbox.create(network={"rules": rules}) as sb:
+with Sandbox.create(allow_internet_access=False, network={"rules": rules}) as sb:
     sb.commands.run("curl -s https://www.example.com")  # → 上游
     sb.commands.run("curl -s https://example.com")      # → CubeEgress 返回 403
 ```
@@ -93,16 +98,16 @@ with Sandbox.create(network={"rules": rules}) as sb:
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `scheme` | `"http"` / `"https"` | 大小写不敏感。与 `port` 的搭配语义见[自定义 L7 端口](#自定义-l7-端口)。 |
-| `port` | int | 要拦截的目的 TCP 端口，`1`–`65535`。必须与 `scheme` 同时设置；见[自定义 L7 端口](#自定义-l7-端口)。 |
-| `sni` | string | TLS ClientHello 的 SNI；以 `*.` 开头时表示"任意子域"——`*.example.com` 同时命中 `www.example.com` 和 `foo.bar.example.com`，但**不**命中 apex |
-| `host` | string | 匹配 HTTP `Host:` 头（自动去除端口部分）；语义与 `sni` 相同 —— 支持精确匹配，或以 `*.` 开头的子域通配（大小写不敏感）|
-| `method` | 方法列表 | 列表内 OR 关系（`["GET", "POST"]`） |
-| `path` | string | 匹配 `ngx.var.uri`；默认精确匹配，或以单个 `*` 结尾的前缀匹配（如 `/v1/*` 同时命中 `/v1/chat` 和 `/v1/embeddings`） |
+| `scheme` | `"http"` / `"https"` / `"tls"` | 大小写不敏感。`"tls"` 启用 `:8444` 仅 SNI 透传（不做 MITM）。见[自定义 L7 端口与 TLS 透传](#自定义-l7-端口与-tls-透传)。 |
+| `port` | int | 要拦截的目的 TCP 端口，`1`–`65535`。必须与 `scheme` 同时设置；`scheme="tls"` 时必填。 |
+| `sni` | string | TLS ClientHello 的 SNI；以 `*.` 开头时表示"任意子域"——`*.example.com` 同时命中 `www.example.com` 和 `foo.bar.example.com`，但**不**命中 apex（大小写不敏感、自动去除尾部 `.`） |
+| `host` | string | 匹配 HTTP `Host:` 头（自动去除端口与尾部 `.`）；`scheme="tls"` 禁止设置；通配语义与 `sni` 相同 |
+| `method` | 方法列表 | 列表内 OR 关系（`["GET", "POST"]`）；`scheme="tls"` 禁止设置 |
+| `path` | string | 匹配 `ngx.var.uri`（含路径穿越、编码斜杠、分号等歧义路径统一 403 拒绝）；默认精确匹配，或以单个 `*` 结尾的前缀匹配（如 `/v1/*`）；`scheme="tls"` 禁止设置 |
 
 请求要同时满足所有出现的字段；未出现的字段视作通配。
 
-### 自定义 L7 端口
+### 自定义 L7 端口与 TLS 透传
 
 默认情况下，一条规则拦截经典的 `{80/http, 443/https}` 集合。可选
 的 `port` + `scheme` 组合可以收窄或扩展哪个 TCP 端口会被送进代理：
@@ -111,8 +116,10 @@ with Sandbox.create(network={"rules": rules}) as sb:
 | --- | --- | --- |
 | 省略 | 省略 | `{80/http, 443/https}` —— 默认集合（向后兼容） |
 | 省略 | `"http"` / `"https"` | 仅该 scheme 的默认端口（`http` → 80，`https` → 443） |
-| 设置 | 设置 | 精确的 `(host, port, scheme)` 组合 —— 例如 `tcp/8443` 上的 API |
+| 设置 | `"http"` / `"https"` | 精确的 `(port, scheme)` HTTP/HTTPS MITM 拦截 —— 例如 `tcp/8443` 上的 API |
+| 设置 | `"tls"` | `:8444` 仅 SNI TLS 透传，不终止 TLS —— 例如 `tcp/9443` 上的 gRPC / IMAPS / mTLS |
 | 设置 | 省略 | 非法 —— `port` 必须搭配 `scheme` |
+| 省略 | `"tls"` | 非法 —— `scheme="tls"` 必须显式指定 `port` |
 
 ```python
 from cubesandbox import Sandbox, Rule, Match, Action
@@ -130,6 +137,12 @@ rules = [
         match=Match(host="metrics.internal.example", port=18080, scheme="http"),
         action=Action(allow=True),
     ),
+    # 仅按 SNI 做 TLS 透传(不终止 TLS,保留原始证书与 mTLS)
+    Rule(
+        name="grpc_tls_passthrough",
+        match=Match(sni="grpc.internal.example", port=9443, scheme="tls"),
+        action=Action(allow=True),
+    ),
     # 只给 scheme 时仍走经典端口,但只匹配其中一侧
     Rule(
         name="https_only",
@@ -138,7 +151,7 @@ rules = [
     ),
 ]
 
-with Sandbox.create(network={"rules": rules}) as sb:
+with Sandbox.create(allow_internet_access=False, network={"rules": rules}) as sb:
     sb.commands.run("curl -s https://api.internal.example:8443/health")
     sb.commands.run("curl -s http://metrics.internal.example:18080/")
     sb.commands.run("curl -s https://public.example/")  # → 被代理
@@ -146,13 +159,22 @@ with Sandbox.create(network={"rules": rules}) as sb:
 
 约束（SDK 客户端先校验，服务端再校验一次）：
 
-- `port` 必须在 `[1, 65535]`；`scheme` 必须是 `http` 或
-  `https`（大小写不敏感）。
+- `port` 必须在 `[1, 65535]`；`scheme` 必须是 `http`、`https` 或
+  `tls`（大小写不敏感）。
+- `scheme="tls"` 必须指定 `port`，且禁止设置 `host`、`method`、
+  `path` 和 `action.inject`。
 - L7 规则的 host 必须是域名或单个 IP —— 不支持子网 CIDR（子网
   无法出现在 HTTP `Host:` 头或 TLS SNI 里）。
-- 共享同一个 `(host, port)` 的所有规则必须对 `scheme` 达成一致；
-  冲突的 policy 会被整体拒绝。
-- 每个 host 最多 8 个不同的 `(port, scheme)` 组合。
+- **每沙箱同端口单 scheme 唯一**：单个沙箱内，所有 `allow_out` 域名
+  条目与 `network.rules` 共享同一端口时必须使用同一 `scheme`
+  （`http` / `https` / `tls`）；冲突策略会返回 `400 Bad Request`。
+- **每沙箱去重后最多 8 个牵引 `(port, scheme)` 组合**。
+- **必须配置 deny-all 兜底**：包含 `allow_out` 域名或 `network.rules`
+  的沙箱必须设置 `allow_internet_access=False` 或在 `deny_out` 中
+  包含 `0.0.0.0/0`。
+- **重叠互斥**：若 `allow_out` 域名条目与 `network.rules` 在同一端口
+  存在域名交集（包括 `*.base` 或 `*`），请求会被 `400 Bad Request`
+  拒绝 —— 请统一在 `network.rules` 中表达该域名和端口的全部规则。
 
 任何规则都没有覆盖的端口，仍回落到 L3/L4 的 `allow_out` /
 `deny_out` 策略，不会进入 CubeEgress。
@@ -167,15 +189,6 @@ host="*.example.com"` 与 `allow host="api.example.com", port=8443,
 scheme="https"` 同时存在时，deny 仍会命中
 `api.example.com:8443`，最终结果由规则顺序（先命中先生效）决定。
 若想放行这个例外，把更具体的 allow 规则放在前面。
-
-同一个域名可以同时出现在 L3/L4 的 `allow_out` 列表和某条 L7
-`rule` 里，此时两者**并存**：该域名学到的 IP 会同时得到一条纯
-`/32` 任意端口放行条目（让非 rule 端口保留普通的 L3/L4 SNAT 访
-问）**和**每个 rule 端口一条 L7 `(ip, port)` 条目（让这些端口被
-送进 CubeEgress 代理）。更精确的 `(ip, port)` 匹配对 rule 端口生
-效，`/32` 兜底其余端口。换句话说，给一个已在 `allow_out` 里的域
-名再加 L7 rule，**不会**移除它原有的纯 L3 放行 —— 只是在 rule 的
-端口上叠加了 L7 拦截。
 
 ::: tip 单层 vs 多层子域
 `*.example.com` 不区分子域层数，**所有**结尾命中的子域都算。
@@ -397,8 +410,9 @@ SDK 命令使用 envd 单独初始化的环境，具体生命周期见下文。
   沙箱里的 TLS 客户端**不**信任 CubeEgress 签的 leaf 证书，
   HTTPS 在规则评估之前就会因 self-signed cert 报错。
 
-代理本身的部署（systemd 单元、CA 引导、iptables oneshot 服务）见
-[`deploy/one-click`](https://github.com/tencentcloud/CubeSandbox/tree/master/deploy/one-click)
+代理本身的部署（systemd 单元、CA 引导、iptables oneshot 服务及
+每 30 秒触发的 `cube-sandbox-cube-egress-net-reconcile.timer` 自愈
+循环）见 [`deploy/one-click`](https://github.com/tencentcloud/CubeSandbox/tree/master/deploy/one-click)
 源码 —— 那一套会自动把 CubeEgress 接到 control 和 compute target
 里。
 
@@ -412,16 +426,18 @@ SDK 命令使用 envd 单独初始化的环境，具体生命周期见下文。
 
 ### lua 文件布局
 
-数据面按 nginx phase 拆成 `CubeEgress/lua/` 下的多个文件：
+数据面按职责拆成 `CubeEgress/lua/` 下的多个模块：
 
 | 文件 | Phase | 作用 |
 | --- | --- | --- |
-| `cert_signer.lua` | `ssl_certificate_by_lua` | 按 SNI 现场签发 leaf 证书 |
-| `bootstrap.lua` | `init_worker_by_lua`（仅 worker 0）| 启动时从 Cubelet 内置 network runtime 拉初始策略 |
-| `access_phase.lua` | `access_by_lua` | 每个请求做 match → action → inject 决策 |
-| `policy.lua` | （模块）| 内存中的策略表，由 `admin.lua` 和 `bootstrap.lua` 写入 |
-| `admin.lua` | `:9091` 上的 `content_by_lua`（默认；`CUBE_EGRESS_ADMIN_PORT`） | 策略 CRUD admin API |
-| `audit.lua` | `log_by_lua` | 落 JSONL 审计日志 |
+| `cert_signer.lua` | `ssl_certificate_by_lua` | 对预检通过的 SNI 现场签发 leaf 证书 |
+| `init_worker_phase.lua` / `bootstrap.lua` | `init_worker_by_lua`（worker 0）| 启动时带退避与周期后台重试从 Cubelet 拉初始策略与 `global_egress`（失败时保持 fail-closed） |
+| `access_phase.lua` | `access_by_lua`（`:8080` / `:8443`）| 执行 SNI/Host/路径校验、match → action → inject 及上游目标解析 |
+| `stream_phase.lua` | `preread_by_lua` / `balancer_by_lua`（`:8444`）| 仅 SNI TLS 透传（`scheme="tls"`）及 `stream` 子系统本地 `:9092` 同步/健康检查 |
+| `upstream_resolver.lua` | （模块）| 独立上游 DNS 解析 + `global_egress` 黑白名单 CIDR 校验 |
+| `policy.lua` / `port_scheme.lua` | （模块）| 内存策略存储（`http`/`stream` 独立 shared dict）与 `(port, scheme)` 匹配 |
+| `admin.lua` | `:9091` 上的 `content_by_lua`（`CUBE_EGRESS_ADMIN_PORT`） | 策略与 `global_egress` CRUD API 及 `/admin/v1/health`（`http` 与 `stream` 均就绪前返回 `503`） |
+| `audit.lua` | `log_by_lua` / `ssl_certificate_by_lua` | 落 JSONL 请求审计与 TLS 握手事件日志 |
 | `redactor.lua` | （helper）| 把敏感数据从用户可见路径里抹掉 |
 
 `nginx.conf` 在每个 phase block 里通过 `require("…")` 调它们；

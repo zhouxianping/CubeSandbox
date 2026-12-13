@@ -21,9 +21,17 @@ local upstream_resolver = require "upstream_resolver"
 
 local _M = {}
 
-local function lower(s)
-    if type(s) ~= "string" then return nil end
-    return string.lower(s)
+local function normalize_host(s)
+    if type(s) ~= "string" or s == "" then return nil end
+    if string.find(s, "[%s%c]") then return nil end
+    local norm = string.lower(s)
+    if string.sub(norm, -1) == "." then
+        norm = string.sub(norm, 1, -2)
+    end
+    if norm == "" or string.sub(norm, -1) == "." then
+        return nil
+    end
+    return norm
 end
 
 local function suffix_match(s, suffix)
@@ -34,12 +42,10 @@ local function suffix_match(s, suffix)
 end
 
 local function domain_match(pattern, value)
-    pattern = lower(pattern)
-    value = lower(value)
-    if not pattern or not value or value == "" then return false end
-    local star = pattern
-    if string.sub(star, -1) == "." then star = string.sub(star, 1, -2) end
-    if star == "*" then return true end
+    pattern = normalize_host(pattern)
+    value = normalize_host(value)
+    if not pattern or not value then return false end
+    if pattern == "*" then return true end
     if string.sub(pattern, 1, 2) == "*." and #pattern > 2 then
         return suffix_match(value, string.sub(pattern, 2))
     end
@@ -53,6 +59,10 @@ local function match_policy(p, sni, dst_port)
     end
     if type(sni) ~= "string" or sni == "" then
         return false, "missing_sni", nil
+    end
+    local norm_sni = normalize_host(sni)
+    if not norm_sni then
+        return false, "invalid_sni", nil
     end
     local port = tonumber(dst_port)
     if not port then
@@ -74,7 +84,7 @@ local function match_policy(p, sni, dst_port)
                 -- qualifiers cannot match TLS connections.
                 local http_only = (m.host ~= nil or m.method ~= nil or m.path ~= nil)
                 if not http_only then
-                    local sni_ok = (m.sni == nil) or domain_match(m.sni, sni)
+                    local sni_ok = (m.sni == nil) or domain_match(m.sni, norm_sni)
                     if sni_ok then
                         if is_allow then
                             return true, r.id, r
@@ -91,7 +101,7 @@ end
 
 -- Public: called from stream preread_by_lua_block on :8444 transparent.
 function _M.decide()
-    local meta = ngx.shared.meta_store
+    local meta = ngx.shared.stream_meta_store or ngx.shared.meta_store
     local bootstrap_status = (meta and meta:get("bootstrap_status")) or "unknown"
     if bootstrap_status ~= "ready" and bootstrap_status ~= "skipped" then
         ngx.log(ngx.WARN, "[stream] bootstrap_status=", bootstrap_status, "; denying TLS connection")
@@ -127,7 +137,8 @@ function _M.decide()
         return ngx.exit(ngx.ERROR)
     end
 
-    local resolved_ip, rerr = upstream_resolver.resolve_and_check(sni, dst_ip, dst_port)
+    local norm_sni = normalize_host(sni)
+    local resolved_ip, rerr = upstream_resolver.resolve_and_check(norm_sni, dst_ip, dst_port)
     if not resolved_ip then
         ngx.log(ngx.NOTICE, "[stream] DENY upstream resolve failed sandbox=", tostring(sandbox_ip),
                             " policy=", tostring(p.policy_id),
@@ -179,6 +190,13 @@ function _M.handle_sync()
     local cmd, derr = cjson.decode(line)
     if type(cmd) ~= "table" then
         sock:send(cjson.encode({ ok = false, error = "invalid JSON: " .. tostring(derr) }) .. "\n")
+        return
+    end
+
+    if cmd.op == "health" then
+        local meta = ngx.shared.stream_meta_store or ngx.shared.meta_store
+        local bootstrap_status = (meta and meta:get("bootstrap_status")) or "unknown"
+        sock:send(cjson.encode({ ok = true, bootstrap_status = bootstrap_status }) .. "\n")
         return
     end
 

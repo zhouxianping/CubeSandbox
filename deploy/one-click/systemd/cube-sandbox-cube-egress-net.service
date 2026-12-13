@@ -4,7 +4,7 @@ After=network-online.target cube-sandbox-cubelet.service
 Wants=network-online.target
 Requires=cube-sandbox-cubelet.service
 ConditionPathExists=/usr/local/services/cubetoolbox/.one-click.env
-PartOf=cube-sandbox-control.target cube-sandbox-compute.target
+PartOf=cube-sandbox-control.target cube-sandbox-compute.target cube-sandbox-cubelet.service
 # No Restart=/StartLimit: refused at load time on systemd < 244 (RHEL/CentOS/
 # OpenCloudOS 8). Init retries live in the start wrapper.
 

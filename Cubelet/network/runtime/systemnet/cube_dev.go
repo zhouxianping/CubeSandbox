@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"syscall"
 
 	"github.com/vishvananda/netlink"
@@ -156,4 +157,31 @@ func EnsureRouteToCubeDev(cidr string, dev *CubeDev) error {
 		}
 	}
 	return netlinkRouteReplace(filter)
+}
+
+// EnsureCubeDevForwardDrop installs a fail-closed rule at the head of
+// filter/FORWARD dropping any packet arriving on cube-dev:
+//
+//	iptables -t filter -I FORWARD -i cube-dev -j DROP
+//
+// Packets redirected by CubeVS into cube-dev ingress are only ever meant for
+// local delivery (TPROXY into CubeEgress or host INPUT), never to be forwarded
+// out another interface. Installing this rule during cube-dev initialization
+// ensures it is in place before ip_forward=1 or CubeVS eBPF hooks are enabled,
+// and remains intact across CubeEgress restarts or TRANSPROXY rule teardowns.
+func EnsureCubeDevForwardDrop(dev *CubeDev) error {
+	if dev == nil || strings.TrimSpace(dev.Name) == "" {
+		return fmt.Errorf("cube-dev is not initialized")
+	}
+	checkArgs := []string{"-t", "filter", "-C", "FORWARD", "-i", dev.Name, "-j", "DROP"}
+	if err := execCommand("iptables", checkArgs...).Run(); err == nil {
+		return nil
+	}
+	insertArgs := []string{"-t", "filter", "-I", "FORWARD", "-i", dev.Name, "-j", "DROP"}
+	out, err := execCommand("iptables", insertArgs...).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("iptables %s failed: %w: %s",
+			strings.Join(insertArgs, " "), err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }

@@ -195,9 +195,59 @@ local function h_delete_policy(sandbox_ip)
     return send_json(200, { ok = true })
 end
 
+local function is_bootstrap_ready(status)
+    return status == "ready" or status == "skipped"
+end
+
+local function query_stream_bootstrap_status()
+    local port = tonumber(os.getenv("CUBE_EGRESS_STREAM_SYNC_PORT")) or 9092
+    if port <= 0 then return nil, nil end
+
+    local sock = ngx.socket and ngx.socket.tcp and ngx.socket.tcp()
+    if not sock then return "unknown", "cosocket unavailable" end
+    sock:settimeout(1000)
+    local ok, err = sock:connect("127.0.0.1", port)
+    if not ok then
+        return "unreachable", "stream sync connect failed: " .. tostring(err)
+    end
+    local _, serr = sock:send('{"op":"health"}\n')
+    if serr then
+        sock:close()
+        return "unreachable", "stream sync send failed: " .. tostring(serr)
+    end
+    local line, rerr = sock:receive("*l")
+    sock:close()
+    if not line then
+        return "unreachable", "stream sync read failed: " .. tostring(rerr)
+    end
+    local resp = cjson.decode(line)
+    if type(resp) ~= "table" or not resp.ok then
+        return "unknown", "stream health rejected"
+    end
+    return resp.bootstrap_status or "unknown", nil
+end
+
+local function compute_health_payload(http_status, stream_status, policy_count, version_info)
+    local http_ready = is_bootstrap_ready(http_status)
+    local stream_ready = (stream_status == nil) or is_bootstrap_ready(stream_status)
+    local healthy = http_ready and stream_ready
+    local code = healthy and 200 or 503
+    local payload = {
+        status                  = healthy and "ok" or "not_ready",
+        bootstrap_status        = http_status,
+        stream_bootstrap_status = stream_status or http_status,
+        policy_count            = policy_count,
+        version                 = version_info.version,
+        commit                  = version_info.commit,
+        build_time              = version_info.build_time,
+    }
+    return code, payload
+end
+
 local function h_health()
     local meta = ngx.shared.meta_store
     local bootstrap_status = (meta and meta:get("bootstrap_status")) or "unknown"
+    local stream_status = query_stream_bootstrap_status()
 
     -- Read version info from the build-time metadata file.
     local version_info = {version = "unknown", commit = "unknown", build_time = "unknown"}
@@ -211,14 +261,10 @@ local function h_health()
         end
     end
 
-    return send_json(200, {
-        status            = "ok",
-        bootstrap_status  = bootstrap_status,
-        policy_count      = policy.count(),
-        version           = version_info.version,
-        commit            = version_info.commit,
-        build_time        = version_info.build_time,
-    })
+    local code, payload = compute_health_payload(
+        bootstrap_status, stream_status, policy.count(), version_info
+    )
+    return send_json(code, payload)
 end
 
 local function h_get_global_egress()
@@ -291,5 +337,7 @@ function _M.dispatch()
     end
     return err_response(404, "not found")
 end
+
+_M._compute_health_payload = compute_health_payload
 
 return _M

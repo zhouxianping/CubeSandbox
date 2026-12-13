@@ -93,7 +93,9 @@ local function normalize_identity(value)
         return nil, "leading or trailing whitespace"
     end
     local identity = string.gsub(string.lower(value), "%.$", "")
-    if identity == "" then return nil, "empty" end
+    if identity == "" or string.sub(identity, -1) == "." then
+        return nil, "empty or multiple trailing dots"
+    end
 
     if string.find(identity, "/", 1, true) then
         -- CIDR notation: only a /32 IPv4 literal is meaningful here.
@@ -284,10 +286,18 @@ _M._compute_fingerprint = compute_fingerprint  -- exported for tests
 
 -- ---------- index helpers ----------
 
+local function store_name()
+    if ngx and ngx.config and ngx.config.subsystem == "stream" then
+        return "stream_" .. STORE
+    end
+    return STORE
+end
+
 local function shared()
-    local d = ngx.shared[STORE]
+    local name = store_name()
+    local d = ngx.shared[name]
     if not d then
-        error("lua_shared_dict '" .. STORE .. "' not declared in nginx.conf")
+        error("lua_shared_dict '" .. name .. "' not declared in nginx.conf")
     end
     return d
 end

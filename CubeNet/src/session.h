@@ -212,31 +212,24 @@ static __always_inline bool global_egress_denied(__u32 daddr, __u16 dport,
  * @dport:    destination port in network byte order (0 for port-agnostic)
  * @protocol: IPPROTO_* of the candidate flow
  *
- * Priority: allow_out_v3 > deny_out > default allow.
+ * Priority: allow_out_v3 > mvm_meta.l7_ports > deny_out > default allow.
  *
  *   1. Look up (daddr, dport, protocol)/56 in allow_out_v3. LPM
  *      automatically falls back to a matching (daddr, dport)/48, /32 or
- *      subnet entry. A non-expired L7_REQUIRED entry written as an exact
- *      (ip, port, proto)/56 row returns FLOW_HTTP / FLOW_HTTPS whatever the
- *      protocol: the row's key already names the protocol it authorizes
- *      (userspace writes L7 rows with proto TCP, so UDP and ICMP never hit
- *      them and fall back to the plain /32 or subnet row, if any). A legacy
- *      (ip, port)/48 L7 row kept from an older release matches every
- *      protocol, so only its TCP goes to L7; UDP and ICMP keep the old
- *      FLOW_SNAT verdict. Any other non-expired allow entry returns
- *      FLOW_SNAT.
- *   2. Else if deny_out matches a /32 (or wider) entry, the flow is
+ *      subnet entry. Explicit static IP allow_out entries return FLOW_SNAT
+ *      (unless a legacy row still carries NET_POLICY_FLAG_L7_REQUIRED, in
+ *      which case TCP is mapped via l7_scheme_to_verdict()).
+ *   2. For TCP packets, if mvm_meta.policy_flags has
+ *      POLICY_FLAG_L7_STEER_ENABLED and dport matches one of the sandbox's
+ *      static mvm_meta.l7_ports entries, return FLOW_HTTP / FLOW_HTTPS /
+ *      FLOW_TLS so CubeEgress enforces Host/SNI + upstream DNS + global
+ *      egress policy even when deny_out has 0.0.0.0/0.
+ *   3. Else if deny_out matches a /32 (or wider) entry, the flow is
  *      rejected (FLOW_REJECT).
- *   3. Otherwise the flow is allowed via SNAT (default allow).
+ *   4. Otherwise the flow is allowed via SNAT (default allow).
  *
  * Traffic to mvm_gateway_ip is internal (destined for cube-dev) and always
  * allowed regardless of policy.
- *
- * The exact (/56) lookup is performed FIRST, before the deny check. This is
- * the key fix for DNS-learned L7 entries: those are stored as (ip, port, TCP)/56
- * in allow_out_v3, but the old session_policy_allowed() used a hardcoded
- * /32 key and could never match them, so an already-authorized L7 flow fell
- * through to deny_out (e.g. 0.0.0.0/0) and was silently dropped.
  */
 static __always_inline __u8 l7_scheme_to_verdict(__u8 scheme)
 {

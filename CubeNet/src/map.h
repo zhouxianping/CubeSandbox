@@ -121,11 +121,8 @@ struct {
  * Inner keys use lpm_key_v3 so a single longest-prefix lookup resolves
  * exact (ip, port, proto) (prefixlen 56), legacy exact (ip, port) (prefixlen 48),
  * ip-only / any-port (prefixlen 32), or ip/mask subnet (prefixlen < 32)
- * rules. Inner values use
- * net_policy_value_v3, which marks the L7 scheme directly (the port is
- * now part of the key, so no per-packet (port, scheme) array scan).
- * A zero expires_at_ns means a static entry; a non-zero expires_at_ns
- * means a temporary DNS-learned entry.
+ * rules. All newly written entries are static (expires_at_ns == 0); static
+ * L7/TLS port steering lives in mvm_meta.l7_ports (see cubevs.h).
  */
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH_OF_MAPS);

@@ -6,11 +6,26 @@
 from __future__ import annotations
 
 import os
+import re
+
+from framework.assertions import assert_command_ok
 
 L7_HTTP_TIMEOUT = int(os.environ.get("SDK_E2E_L7_HTTP_TIMEOUT", "15"))
 L7_ATTEMPTS = 3
 L7_BLOCKING_PHASES_PER_ATTEMPT = 4
 L7_COMMAND_MARGIN = 5
+# CubeEgress MITM CA CN. The authoritative value (one-click prepare and the
+# k8s chart, deploy/.../cube-egress-prepare.sh + chart values caCommonName) is
+# "CubeSandbox Egress MITM CA". Override with SDK_E2E_L7_MITM_CA_CN if a
+# deployment customized it. A regex fallback also tolerates spacing variants.
+MITM_CA_CN = os.environ.get("SDK_E2E_L7_MITM_CA_CN", "CubeSandbox Egress MITM CA")
+
+
+def is_mitm_ca_issuer(issuer: str, expected_cn: str = MITM_CA_CN) -> bool:
+    """Return True when *issuer* identifies CubeEgress's MITM CA."""
+    return expected_cn in issuer or bool(
+        re.search(r"Cube\s*Sandbox\s+Egress", issuer, re.IGNORECASE)
+    )
 
 
 def l7_command_timeout(
@@ -30,6 +45,7 @@ def http_json_command(
     url: str,
     *,
     method: str = "GET",
+    headers: dict[str, str] | None = None,
     timeout: int = L7_HTTP_TIMEOUT,
     attempts: int = L7_ATTEMPTS,
     backoff_enabled: bool = True,
@@ -40,6 +56,7 @@ def http_json_command(
         "import ssl, time, urllib.error, urllib.request\n"
         f"url = {url!r}\n"
         f"method = {method!r}\n"
+        f"headers = {dict(headers or {})!r}\n"
         f"timeout = {timeout!r}\n"
         f"attempts = {attempts!r}\n"
         f"backoff_enabled = {backoff_enabled!r}\n"
@@ -47,7 +64,7 @@ def http_json_command(
         "last = None\n"
         "for attempt in range(attempts):\n"
         "    try:\n"
-        "        req = urllib.request.Request(url, method=method)\n"
+        "        req = urllib.request.Request(url, method=method, headers=headers)\n"
         "        with urllib.request.urlopen(req, context=ctx, timeout=timeout) as resp:\n"
         "            body = resp.read().decode('utf-8', errors='replace')\n"
         "            print(f'STATUS:{resp.status}')\n"
@@ -73,4 +90,130 @@ def http_json_command(
         "else:\n"
         "    print(f'ERROR:{type(last).__name__}:{last}')\n"
         "PY"
+    )
+
+
+def raw_https_request_command(
+    connect_host: str,
+    port: int = 443,
+    *,
+    sni: str | None = None,
+    host_header: str,
+    raw_target: str = "/",
+    method: str = "GET",
+    timeout: int = L7_HTTP_TIMEOUT,
+) -> str:
+    """Send a raw HTTP/1.1 request over TLS without URL normalization or Host/SNI coupling.
+
+    Useful for security regression probes (Host != SNI, trailing-dot SNI/Host,
+    ambiguous raw request-targets like ``/a/../b`` or ``/a;b``) where high-level
+    HTTP clients would rewrite the request before it hits CubeEgress.
+    """
+    return (
+        "python3 - <<'PY'\n"
+        "import socket, ssl\n"
+        f"connect_host = {connect_host!r}\n"
+        f"port = {port!r}\n"
+        f"sni = {sni!r}\n"
+        f"host_header = {host_header!r}\n"
+        f"raw_target = {raw_target!r}\n"
+        f"method = {method!r}\n"
+        f"timeout = {timeout!r}\n"
+        "ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)\n"
+        "ctx.check_hostname = False\n"
+        "ctx.verify_mode = ssl.CERT_NONE\n"
+        "try:\n"
+        "    with socket.create_connection((connect_host, port), timeout=timeout) as sock:\n"
+        "        sock.settimeout(timeout)\n"
+        "        with ctx.wrap_socket(sock, server_hostname=sni) as ssock:\n"
+        "            req = (\n"
+        "                f'{method} {raw_target} HTTP/1.1\\r\\n'\n"
+        "                f'Host: {host_header}\\r\\n'\n"
+        "                'Connection: close\\r\\n\\r\\n'\n"
+        "            ).encode('ascii')\n"
+        "            ssock.sendall(req)\n"
+        "            chunks = []\n"
+        "            while True:\n"
+        "                data = ssock.recv(4096)\n"
+        "                if not data:\n"
+        "                    break\n"
+        "                chunks.append(data)\n"
+        "            raw = b''.join(chunks).decode('utf-8', errors='replace')\n"
+        "            first_line = raw.splitlines()[0] if raw else ''\n"
+        "            parts = first_line.split()\n"
+        "            if len(parts) >= 2 and parts[1].isdigit():\n"
+        "                print(f'STATUS:{parts[1]}')\n"
+        "                print(raw)\n"
+        "            else:\n"
+        "                print(f'ERROR:BadResponse:{first_line!r}')\n"
+        "except Exception as exc:\n"
+        "    print(f'ERROR:{type(exc).__name__}:{exc}')\n"
+        "PY"
+    )
+
+
+def tls_issuer_command(
+    host: str,
+    *,
+    port: int = 443,
+    sni: str | None = None,
+    timeout: int = L7_HTTP_TIMEOUT,
+    attempts: int = L7_ATTEMPTS,
+) -> str:
+    """Connect over TLS with *sni* (defaults to *host*) and print the peer leaf cert issuer."""
+    server_name = host if sni is None else sni
+    return (
+        "python3 - <<'PY'\n"
+        "import shutil, socket, ssl, subprocess, tempfile, time\n"
+        f"host = {host!r}\n"
+        f"port = {port!r}\n"
+        f"server_name = {server_name!r}\n"
+        f"timeout = {timeout!r}\n"
+        f"attempts = {attempts!r}\n"
+        "if shutil.which('openssl') is None:\n"
+        "    print('ISSUER:ERROR:openssl_not_found')\n"
+        "    raise SystemExit(0)\n"
+        "ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)\n"
+        "ctx.check_hostname = False\n"
+        "ctx.verify_mode = ssl.CERT_NONE\n"
+        "der = None\n"
+        "last = None\n"
+        "for attempt in range(attempts):\n"
+        "    try:\n"
+        "        with socket.create_connection((host, port), timeout=timeout) as sock:\n"
+        "            with ctx.wrap_socket(sock, server_hostname=server_name) as ssock:\n"
+        "                der = ssock.getpeercert(binary_form=True)\n"
+        "        break\n"
+        "    except Exception as exc:\n"
+        "        last = exc\n"
+        "        if attempt + 1 < attempts:\n"
+        "            time.sleep(min(2 ** attempt, 5))\n"
+        "if not der:\n"
+        "    print(f'ISSUER:ERROR:connect_failed:{type(last).__name__}:{last}')\n"
+        "    raise SystemExit(0)\n"
+        "try:\n"
+        "    with tempfile.NamedTemporaryFile() as tmp:\n"
+        "        tmp.write(der)\n"
+        "        tmp.flush()\n"
+        "        out = subprocess.check_output(\n"
+        "            ['openssl', 'x509', '-inform', 'DER', '-in', tmp.name, '-noout', '-issuer'],\n"
+        "            text=True,\n"
+        "        )\n"
+        "except Exception as exc:\n"
+        "    print(f'ISSUER:ERROR:openssl_failed:{type(exc).__name__}:{exc}')\n"
+        "    raise SystemExit(0)\n"
+        "print('ISSUER:' + out.strip())\n"
+        "PY"
+    )
+
+
+def assert_http_blocked(result, label: str) -> None:
+    """Assert an HTTP/HTTPS request was blocked by policy (TLS handshake rejection or HTTP 403)."""
+    assert_command_ok(result)
+    text = result.stdout.strip()
+    first_line = text.splitlines()[0] if text else ""
+    blocked = first_line == "STATUS:403" or first_line.startswith("ERROR:")
+    assert blocked, (
+        f"{label} should be blocked by egress policy (TLS reject or HTTP 403); "
+        f"stdout={result.stdout[:300]!r} stderr={result.stderr[:200]!r}"
     )

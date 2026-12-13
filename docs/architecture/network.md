@@ -22,7 +22,7 @@ CubeVS attaches one BPF program to each of the three network boundaries a packet
 
 | Program | File | Attach Point | Direction | Role |
 |---------|------|-------------|-----------|------|
-| `from_cube` | `mvmtap.bpf.c` | TC ingress on each TAP device | Sandbox --> Host | Policy check, DNS inspection, SNAT, session creation, ARP proxy |
+| `from_cube` | `mvmtap.bpf.c` | TC ingress on each TAP device | Sandbox --> Host | Policy check, static L7/TLS port steering, SNAT, session creation, ARP proxy |
 | `from_world` | `nodenic.bpf.c` | TC ingress on host NIC | External --> Host | Reverse NAT, port-mapping proxy |
 | `from_envoy` | `localgw.bpf.c` | TC egress on cube-dev | Host --> Sandbox | Handle host-side traffic to sandboxes: transparent-proxy replies (CubeEgress) and host-originated probes |
 
@@ -31,26 +31,25 @@ CubeVS attaches one BPF program to each of the three network boundaries a packet
 The `cubevs/` Go package wraps the BPF lifecycle:
 
 - **`Init()`** loads and pins the three BPF object files, injects host-specific constants (IPs, MACs, interface indices), and attaches the shared TC filters.
-- **`AddTAPDevice()` / `DelTAPDevice()`** register and deregister sandbox TAP devices, including their metadata and network policies (both CIDR-based and domain-based).
+- **`AddTAPDevice()` / `DelTAPDevice()`** register and deregister sandbox TAP devices, including their metadata, CIDR policies, and static L7/TLS steered ports.
 - **`AttachFilter()`** creates the clsact qdisc on a TAP device and attaches the `from_cube` TC filter.
 - **`SetSNATIPs()`** populates the SNAT IP pool.
 - **Port-mapping APIs** (`AddPortMapping`, `DelPortMapping`, ...) update the port-mapping tables at runtime.
-- **Reapers** run as background goroutines: one sweeps expired NAT sessions, another sweeps expired DNS-learned policy entries.
+- **Session reaper** runs as a background goroutine sweeping expired NAT sessions.
 
 ### 1.4 BPF Maps
 
-The three programs share state through pinned BPF maps under `/sys/fs/bpf/`. They fall into six functional groups:
+The three programs share state through pinned BPF maps under `/sys/fs/bpf/`. They fall into five functional groups:
 
 | Group | Maps | Purpose |
 |-------|------|---------|
-| Device registry | `mvmip_to_ifindex`, `ifindex_to_mvmmeta` | IP-to-device and device-to-metadata lookups for each sandbox |
+| Device registry | `mvmip_to_ifindex`, `ifindex_to_mvmmeta` | IP-to-device and device-to-metadata (including `l7_ports` static steering) lookups for each sandbox |
 | NAT sessions | `egress_sessions`, `ingress_sessions` | Bidirectional 5-tuple session tracking (see §3) |
 | SNAT pool | `snat_iplist` | SNAT IPs and per-IP source-port waterlines |
 | Port mappings | `remote_port_mapping`, `local_port_mapping` | Static NAT rules for services the sandbox exposes (see §7) |
-| L3/L4 policy | `allow_out_v3`, `deny_out` | Per-sandbox CIDR allow/deny lists (see §5) |
-| L7 / domain policy | `dns_allow`, `dns_query_track` | Per-sandbox domain rules and pending DNS query state (see §6) |
+| Egress policy | `global_allow_out`, `global_deny_out`, `allow_out_v3`, `deny_out` | Node-wide global policy and per-sandbox static CIDR / IP-port allow/deny lists (see §5) |
 
-Entries in `allow_out_v3` carry an optional expiration, which lets DNS-learned rules share the map with statically configured ones.
+Static L7/TLS port steering (`mvm_meta.l7_ports`, up to 8 `(port, scheme)` tuples per sandbox) is embedded directly in `ifindex_to_mvmmeta` so `from_cube` steers TCP traffic to CubeEgress without maintaining per-domain DNS maps (see §6).
 
 Maps are pinned so that programs loaded at different times (for example, per-TAP filters loaded after `Init()`) can share state through the filesystem.
 
@@ -76,8 +75,7 @@ graph LR
 2. The packet enters the TAP device and hits the `from_cube` TC ingress filter.
 3. `from_cube` checks the destination. If it is the sandbox gateway (`169.254.68.5`), the filter redirects the packet into `cube-dev` so the host stack can handle it.
 4. For all other destinations, `from_cube`:
-   - **Evaluates network policy** against the destination IP (see §5). Traffic that policy has marked for inspection by the L7 transparent proxy (CubeEgress) is redirected into `cube-dev` instead of being NATed directly; the host-side proxy picks it up from there.
-   - **Inspects DNS queries** on the way out, so that domain-based rules (see §6) can learn the resolved IPs when the response comes back.
+   - **Evaluates network policy** against the platform global maps and the sandbox's static `allow_out_v3`, `mvm_meta.l7_ports`, and `deny_out` rules (see §5 & §6). TCP packets matching `mvm_meta.l7_ports` are marked (`0xCE010000` / `0xCE020000` / `0xCE030000`) and redirected into `cube-dev` instead of being NATed directly; host TPROXY rules hand them to CubeEgress (`:8080` / `:8443` / `:8444`).
    - **Creates or updates a NAT session** in `egress_sessions` and `ingress_sessions`.
    - **Performs SNAT**: replaces the sandbox source IP and port with an IP from the SNAT pool and a dynamically allocated port, updating L3 and L4 checksums.
    - **Redirects** the rewritten packet to the host NIC.
@@ -185,8 +183,8 @@ CubeVS enforces per-sandbox outbound network policies entirely in kernel space, 
 
 Each sandbox can have two LPM tries associated with its TAP device:
 
-- **`allow_out_v3`** -- An allow list keyed by `(destination IP, destination port, protocol)` with longest-prefix match. A row is an IP/CIDR (`/32` or shorter, any port and protocol), or an exact `(ip, port, proto)/56` row: an L7 rule's port (TCP, carrying `L7_REQUIRED`) or a port-scoped `allow_out` entry such as `203.0.113.10:993:tcp`. Older releases wrote L7 rows as `(ip, port)/48`; the datapath still honours them until a sandbox's policy is next converged. If the destination matches, the packet is allowed regardless of the deny list. Entries can carry an expiration, which is how DNS-learned rules (§6) coexist with static ones in the same map.
-- **`deny_out`** -- A deny list of destination CIDRs. If the destination matches (and it was not in the allow list), the packet is dropped.
+- **`allow_out_v3`** -- A static allow list keyed by `(destination IP, destination port, protocol)` with longest-prefix match. A row is an IP/CIDR (`/32` or shorter, any port and protocol) or an exact `(ip, port, proto)/56` row for a port-scoped L4 IP entry such as `203.0.113.10:993:tcp`. If the destination matches, the packet is allowed via direct SNAT regardless of `deny_out` (and takes precedence over wildcard L7 port steering).
+- **`deny_out`** -- A deny list of destination CIDRs. If the destination matches (and neither `allow_out_v3` nor `mvm_meta.l7_ports` matched), the packet is rejected (TCP RST / non-TCP drop).
 
 Both are implemented as hash-of-maps keyed by TAP ifindex, so policy updates for one sandbox never touch the maps belonging to other sandboxes.
 
@@ -195,45 +193,45 @@ Both are implemented as hash-of-maps keyed by TAP ifindex, so policy updates for
 For each outbound packet:
 
 1. If the destination is the sandbox gateway (`169.254.68.5`): allow (internal traffic).
-2. If `allow_out_v3` has a matching entry: allow.
-3. If `deny_out` has a matching entry: drop.
-4. Otherwise: allow.
+2. Evaluate platform global policy (`global_allow_out` → `global_deny_out`); if globally denied, reject immediately.
+3. If `allow_out_v3` has a matching static entry: allow via direct SNAT.
+4. If TCP and `mvm_meta.l7_ports` matches the destination port: mark and redirect to `cube-dev` for CubeEgress (see §6).
+5. If `deny_out` has a matching entry: reject (TCP RST / non-TCP drop).
+6. Otherwise: allow via SNAT.
 
-The priority is **allow > deny > default-allow**, so an operator can install a broad deny rule (`0.0.0.0/0`, blocking all internet access) and then punch specific holes with allow rules.
+The priority is **`global_deny_out` (unless exempted by `global_allow_out`) > `allow_out_v3` > `mvm_meta.l7_ports` > `deny_out` > default-allow**, so an operator can install a broad deny rule (`0.0.0.0/0`, blocking all internet access) and then punch specific direct-IP holes (`allow_out_v3`) or steer selected TCP ports to CubeEgress (`mvm_meta.l7_ports`).
 
-Regardless of policy configuration, CubeVS always denies the following private and link-local ranges so that a sandbox cannot probe the host's internal network or other sandboxes: `10.0.0.0/8`, `127.0.0.0/8`, `169.254.0.0/16`, `172.16.0.0/12`, `192.168.0.0/16`.
+Regardless of sandbox policy configuration, the platform global egress policy ships pre-populated with all 14 RFC 6890 non-public IPv4 ranges (including `10.0.0.0/8`, `127.0.0.0/8`, `169.254.0.0/16`, `172.16.0.0/12`, `192.168.0.0/16`) and node-local addresses (disabled by default on fresh installs so operators can configure exemptions before enabling).
 
 ### 5.3 Policy Configuration
 
 When a TAP device is registered, the caller provides an `MVMOptions` struct with:
 
 - `AllowInternetAccess` -- if `false`, a blanket `0.0.0.0/0` deny rule is installed.
-- `AllowOut` / `DenyOut` -- lists of CIDRs (or, for `AllowOut`, domain names -- see §6 -- and port-scoped entries such as `host:993:tcp` or `host:icmp`).
+- `AllowOut` / `DenyOut` -- lists of IPv4 CIDRs and (for `AllowOut`) L4 IP port-scoped entries such as `203.0.113.10:993:tcp` or `8.8.8.8:icmp`.
+- `L7SteerPorts` -- up to 8 static `(port, scheme)` tuples (`http`, `https`, `tls`) derived by Cubelet from `allow_out` domains and `network.rules` (see §6).
 
-Policies can be updated at runtime by modifying the inner LPM tries without detaching or reloading BPF programs.
+Policies can be updated at runtime by updating the inner LPM tries and `mvm_meta` (and bumping `policy_version`) without detaching or reloading BPF programs.
 
 ---
 
-## 6. Network Policy (Domain-based)
+## 6. Network Policy (Domain-based & Static L7/TLS Port Steering)
 
-CIDR rules are not enough when a service's IPs are dynamic (CDNs, cloud APIs). CubeVS therefore also supports **domain-based** allow rules that are learned from the sandbox's own DNS traffic.
+CIDR rules alone cannot reliably enforce policies for CDN-backed or cloud-hosted domains whose IPs rotate frequently, and DNS-response IP learning creates brittle races with short TTLs, cached replies, and shared anycast IPs. CubeVS therefore does **not** perform DNS interception or IP learning in eBPF. Instead, domain-based `allow_out` entries and `network.rules` are enforced by **static per-sandbox TCP port steering into CubeEgress**.
 
 ### 6.1 How It Works
 
-Domain rules are stored per sandbox in `dns_allow`, an LPM trie keyed by reversed lower-case domain name. Two shapes are supported:
-
-- Exact match, for example `qq.com` -- matches only `qq.com`.
-- Wildcard prefix, for example `*.qq.com` -- matches subdomains such as `a.qq.com` but not the apex.
-
-When the sandbox sends a DNS query, `from_cube` extracts the queried name and looks it up in `dns_allow`. If the name is allowed, the query id and source port are recorded in `dns_query_track`. When the response comes back, `from_world` matches it against `dns_query_track`. A learnable positive A reply is not forwarded to the sandbox: the kernel hands the frame to Cubelet, which inserts each resolved IP into the sandbox's `allow_out_v3` with an expiration derived from the DNS TTL and injects the frame onto the TAP. The DNS reaper sweeps expired entries in the same way the NAT session reaper sweeps stale connections.
-
-Cubelet is on this delivery path. While it is stopped, DNS for names that match a domain rule is blocked. Names that match no rule, and negative or truncated replies, are still forwarded by the datapath. Addresses already learned stay in the kernel map until their TTL expires.
-
-Because DNS-learned rules land in the same `allow_out_v3` map as static CIDRs, the fast path in §5 does not need any special case for them.
+1. **Control-plane synthesis**: Cubelet translates `allow_out` domain entries (exact `example.com`, wildcard `*.example.com`, and port-scoped `<domain>:<port>:http|https|tls`) into synthesized allow rules alongside explicit `network.rules`, pushes the full rule set (plus node-level `global_egress`) to CubeEgress, and computes the sandbox's deduplicated `(port, scheme)` table (`L7SteerPorts`, max 8 distinct ports, single scheme per port).
+2. **Kernel static port steering**: CubeVS writes `L7SteerPorts` into `ifindex_to_mvmmeta[ifindex].l7_ports` and sets `POLICY_FLAG_L7_STEER_ENABLED`. On every outbound TCP packet that did not match a static `allow_out_v3` IP entry, `from_cube` scans `mvm_meta.l7_ports` (unrolled fixed bound of 8):
+   - `http` → marks packet `0xCE010000` → host TPROXY to CubeEgress `:8080`
+   - `https` → marks packet `0xCE020000` → host TPROXY to CubeEgress `:8443` (TLS MITM)
+   - `tls` → marks packet `0xCE030000` → host TPROXY to CubeEgress `:8444` (SNI-only TLS passthrough)
+3. **Fail-closed host boundary**: `filter/FORWARD -i cube-dev -j DROP` ensures packets redirected into `cube-dev` are never silently forwarded fail-open if TPROXY rules are absent.
+4. **Proxy enforcement & autonomous DNS**: CubeEgress pre-checks TLS SNI before signing/proxying, enforces `Host == SNI` on HTTPS, evaluates the sandbox's ordered rules, resolves upstream DNS itself (ignoring the sandbox's original destination IP), and checks the resolved IP against the synced `global_egress` policy before connecting upstream.
 
 ### 6.2 Zero Cost When Unused
 
-DNS interception is opt-in per sandbox. Both `from_cube` and `from_world` gate the entire DNS pipeline on a single flag in the sandbox's metadata (`dns_policy_flags`), which is set only when the caller configures domain rules. If it is not configured, DNS packets take the ordinary UDP path with no extra parsing, no `dns_query_track` bookkeeping, and no per-packet lookup into `dns_allow`. Sandboxes that only use CIDR policy pay nothing for the domain-policy machinery.
+Static port steering is opt-in per sandbox via `POLICY_FLAG_L7_STEER_ENABLED` in `mvm_meta.policy_flags`. Sandboxes with only IP/CIDR policies skip the port scan completely and pay zero overhead. DNS traffic from the sandbox always uses normal UDP/TCP port 53 NAT (Cubelet auto-allows the sandbox's configured resolvers on `:53:udp` and `:53:tcp` when domain rules are present).
 
 ---
 

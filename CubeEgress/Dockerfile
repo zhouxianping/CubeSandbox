@@ -1,4 +1,4 @@
-FROM cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/openresty-tproxy:1.29.2.5
+FROM cube-egress/openresty:1.29.2.5-tproxy-amd64
 
 ARG CUBE_VERSION=0.0.0-dev
 ARG CUBE_COMMIT=unknown

@@ -19,6 +19,12 @@ local function assert_false(value, message)
     if value then error(message or "expected false") end
 end
 
+local function assert_eq(actual, expected, message)
+    if actual ~= expected then
+        error((message or "mismatch") .. ": got " .. tostring(actual) .. ", expected " .. tostring(expected))
+    end
+end
+
 local function rule(id, match)
     return {id = id, match = match, action = {allow = true}}
 end
@@ -350,5 +356,329 @@ ok = policy.validate_policy({
     }},
 })
 assert_true(ok, "catch-all without inject should be valid")
+
+-- Trailing-dot FQDN normalization prevents bypassing deny rules with a trailing
+-- dot ("evil.com." / "sub.evil.com.") across HTTP, HTTPS precheck, and Stream TLS.
+assert_true(access._domain_match("evil.com", "evil.com."), "trailing dot must match exact deny pattern")
+assert_true(access._domain_match("evil.com.", "evil.com"), "pattern trailing dot must match bare value")
+assert_true(access._domain_match("*.evil.com", "sub.evil.com."), "trailing dot must match wildcard deny pattern")
+assert_false(access._domain_match("*.evil.com", "evil.com."), "trailing dot on apex must still not match *.evil.com")
+assert_false(access._domain_match("*", "evil.com.."), "multiple trailing dots must not match catch-all *")
+assert_false(access._domain_match("evil.com", "evil.com.."), "multiple trailing dots must be rejected")
+
+local trailing_dot_https_pol = {
+    policy_id = "td-https",
+    rules = {
+        { id = "deny-evil", match = { host = "evil.com" }, action = { allow = false } },
+        { id = "deny-wild", match = { host = "*.blocked.example" }, action = { allow = false } },
+        { id = "allow-all", match = { host = "*" }, action = { allow = true } },
+    },
+}
+local td_ok, td_reason = access._precheck_sni_with_policy(trailing_dot_https_pol, "evil.com.", "1.2.3.4", 443)
+assert_false(td_ok, "HTTPS precheck must deny trailing-dot evil.com.")
+assert_true(td_reason == "rule_deny", "expected rule_deny for evil.com., got " .. tostring(td_reason))
+
+td_ok, td_reason = access._precheck_sni_with_policy(trailing_dot_https_pol, "SUB.BLOCKED.EXAMPLE.", "1.2.3.4", 443)
+assert_false(td_ok, "HTTPS precheck must deny trailing-dot subdomain")
+assert_true(td_reason == "rule_deny", "expected rule_deny for subdomain, got " .. tostring(td_reason))
+
+td_ok, td_reason = access._precheck_sni_with_policy(trailing_dot_https_pol, "evil.com..", "1.2.3.4", 443)
+assert_false(td_ok, "HTTPS precheck must reject double trailing dot")
+assert_true(td_reason == "invalid_sni", "expected invalid_sni for evil.com.., got " .. tostring(td_reason))
+
+td_ok = access._precheck_sni_with_policy(trailing_dot_https_pol, "good.example.", "1.2.3.4", 443)
+assert_true(td_ok, "HTTPS precheck should allow non-denied FQDN with single trailing dot")
+
+-- Stream TLS trailing-dot deny bypass regression.
+local trailing_dot_stream_pol = {
+    policy_id = "td-stream",
+    rules = {
+        { id = "deny-evil", match = { sni = "evil.com", port = 993, scheme = "tls" }, action = { allow = false } },
+        { id = "deny-wild", match = { sni = "*.blocked.example", port = 993, scheme = "tls" }, action = { allow = false } },
+        { id = "allow-all", match = { sni = "*", port = 993, scheme = "tls" }, action = { allow = true } },
+    },
+}
+local st_ok, st_reason = stream._match_policy(trailing_dot_stream_pol, "evil.com.", 993)
+assert_false(st_ok, "stream TLS must deny trailing-dot evil.com.")
+assert_true(st_reason == "rule_deny", "expected rule_deny on stream TLS, got " .. tostring(st_reason))
+
+st_ok, st_reason = stream._match_policy(trailing_dot_stream_pol, "mail.blocked.example.", 993)
+assert_false(st_ok, "stream TLS must deny trailing-dot wildcard match")
+assert_true(st_reason == "rule_deny")
+
+st_ok, st_reason = stream._match_policy(trailing_dot_stream_pol, "evil.com..", 993)
+assert_false(st_ok, "stream TLS must reject double trailing dot")
+assert_true(st_reason == "invalid_sni", "expected invalid_sni on stream TLS, got " .. tostring(st_reason))
+
+st_ok = stream._match_policy(trailing_dot_stream_pol, "imap.qq.com.", 993)
+assert_true(st_ok, "stream TLS should allow non-denied FQDN with single trailing dot")
+
+-- upstream_resolver and policy validation also reject double trailing dots.
+local dbl_ip, dbl_err, dbl_status = resolver.resolve_and_check("evil.com..", "1.2.3.4", 443, function()
+    return {"93.184.216.34"}, nil
+end)
+assert_false(dbl_ip, "resolve_and_check must reject double trailing dot")
+assert_true(dbl_status == 403 and dbl_err == "invalid_upstream_host")
+
+ok = validate({rule("double-dot", {host = "evil.com..", port = 443, scheme = "https"})})
+assert_false(ok, "policy validation must reject double trailing dot")
+
+-- Path ambiguity guard for policies with match.path rules.
+assert_false(access._policy_has_path_rule({ rules = {{ match = { host = "a.com" } }} }))
+assert_true(access._policy_has_path_rule({ rules = {{ match = { host = "a.com", path = "/v1/*" } }} }))
+
+local p_ok, p_err = access._check_raw_request_path("/")
+assert_true(p_ok, "root path must pass: " .. tostring(p_err))
+p_ok, p_err = access._check_raw_request_path("/repos/org/repo?redirect=https%3A%2F%2Fa.b%2Fc;d=1&x=..")
+assert_true(p_ok, "clean path with complex query string must pass: " .. tostring(p_err))
+p_ok, p_err = access._check_raw_request_path("/v1/users/alice%20smith")
+assert_true(p_ok, "clean path with space encoding must pass: " .. tostring(p_err))
+
+local bad_paths = {
+    { "/public/..;/admin",     "ambiguous_path_semicolon" },
+    { "/admin;v=1",            "ambiguous_path_semicolon" },
+    { "/admin%3bv=1",          "ambiguous_path_semicolon" },
+    { "/public\\..\\admin",    "ambiguous_path_backslash" },
+    { "/public%5cadmin",       "ambiguous_path_backslash" },
+    { "/public%2fadmin",       "ambiguous_path_encoded_slash" },
+    { "/public%2Fadmin",       "ambiguous_path_encoded_slash" },
+    { "/public/%2e%2e/admin",  "ambiguous_path_encoded_dot" },
+    { "/public/%252fadmin",    "ambiguous_path_double_encoding" },
+    { "/public/../admin",      "ambiguous_path_dot_segment" },
+    { "/public/./admin",       "ambiguous_path_dot_segment" },
+    { "/public/..",            "ambiguous_path_dot_segment" },
+    { "//admin",               "ambiguous_path_duplicate_slash" },
+    { "/admin%00.jpg",         "ambiguous_path_control_char" },
+    { "/admin%ZZ",             "ambiguous_path_bad_encoding" },
+}
+for _, tc in ipairs(bad_paths) do
+    local ok_p, err_p = access._check_raw_request_path(tc[1])
+    assert_false(ok_p, "ambiguous path must be rejected: " .. tc[1])
+    assert_true(err_p == tc[2], "path " .. tc[1] .. " got " .. tostring(err_p) .. ", want " .. tc[2])
+end
+
+-- nginx.conf must never declare duplicate lua_shared_dict zone names across
+-- http {} and stream {} (OpenResty/nginx shares a single global shm namespace).
+do
+    local conf_path = "./nginx.conf"
+    local f = io.open(conf_path, "r")
+    assert_true(f ~= nil, "failed to open " .. conf_path)
+    local seen = {}
+    for line in f:lines() do
+        local zone = string.match(line, "^%s*lua_shared_dict%s+([%w_%-]+)%s+")
+        if zone then
+            assert_false(seen[zone], "duplicate lua_shared_dict zone in nginx.conf: " .. zone)
+            seen[zone] = true
+        end
+    end
+    f:close()
+    assert_true(seen["policy_store"], "http policy_store missing in nginx.conf")
+    assert_true(seen["meta_store"], "http meta_store missing in nginx.conf")
+    assert_true(seen["dns_cache"], "http dns_cache missing in nginx.conf")
+    assert_true(seen["stream_policy_store"], "stream_policy_store missing in nginx.conf")
+    assert_true(seen["stream_meta_store"], "stream_meta_store missing in nginx.conf")
+    assert_true(seen["stream_dns_cache"], "stream_dns_cache missing in nginx.conf")
+end
+
+-- ssl_certificate_by_lua_block must never access ngx.var.* (OpenResty disables
+-- ngx.var in ssl_certificate_by_lua* and aborts every TLS handshake with
+-- TLSV1_ALERT_INTERNAL_ERROR).
+do
+    local f = io.open("./nginx.conf", "r")
+    assert_true(f ~= nil, "failed to open ./nginx.conf")
+    local content = f:read("*a")
+    f:close()
+    local ssl_block = string.match(content, "ssl_certificate_by_lua_block%s*(%b{})")
+    assert_true(ssl_block ~= nil, "ssl_certificate_by_lua_block missing in nginx.conf")
+    assert_false(string.find(ssl_block, "ngx%.var", 1),
+        "ssl_certificate_by_lua_block must not reference ngx.var.* (use ngx.ssl APIs)")
+    assert_true(string.find(ssl_block, "raw_client_addr", 1, true) ~= nil,
+        "ssl_certificate_by_lua_block should obtain sandbox_ip via ssl.raw_client_addr()")
+    assert_true(string.find(ssl_block, "server_port", 1, true) ~= nil,
+        "ssl_certificate_by_lua_block should obtain dst_port via ssl.server_port()")
+end
+
+-- Stream subsystem must route policy/meta/global_egress to stream_* shared dicts.
+do
+    local function new_dict()
+        local store = {}
+        return {
+            get = function(_, k) return store[k] end,
+            set = function(_, k, v) store[k] = v; return true end,
+            add = function(_, k, v)
+                if store[k] ~= nil then return false, "exists" end
+                store[k] = v
+                return true
+            end,
+            delete = function(_, k) store[k] = nil end,
+            incr = function(_, k, v, init)
+                store[k] = (store[k] or init or 0) + v
+                return store[k]
+            end,
+        }
+    end
+
+    local prev_ngx = _G.ngx
+    local http_pol, stream_pol = new_dict(), new_dict()
+    local http_meta, stream_meta = new_dict(), new_dict()
+    local http_dns, stream_dns = new_dict(), new_dict()
+
+    _G.ngx = {
+        ERR = 0,
+        WARN = 1,
+        NOTICE = 2,
+        log = function() end,
+        time = function() return 1700000000 end,
+        config = { subsystem = "stream" },
+        shared = {
+            policy_store = http_pol,
+            meta_store = http_meta,
+            dns_cache = http_dns,
+            stream_policy_store = stream_pol,
+            stream_meta_store = stream_meta,
+            stream_dns_cache = stream_dns,
+        },
+    }
+
+    local pol_mod = require("policy")
+    local put_ok, put_err = pol_mod.put("192.168.0.50", {
+        policy_id = "stream-test",
+        rules = {
+            { id = "r1", match = { sni = "imap.qq.com", port = 993, scheme = "tls" }, action = { allow = true } },
+        },
+    })
+    assert_true(put_ok, "stream policy.put failed: " .. tostring(put_err))
+    assert_true(stream_pol:get("192.168.0.50") ~= nil, "stream policy must land in stream_policy_store")
+    assert_true(http_pol:get("192.168.0.50") == nil, "stream policy must not touch http policy_store")
+
+    local g_ok, g_err = resolver.set_global_egress({ allow_out = {"10.0.0.5:993:tcp"}, deny_out = {"10.0.0.0/8"} })
+    assert_true(g_ok, "stream set_global_egress failed: " .. tostring(g_err))
+    assert_true(stream_meta:get("global_egress_policy") ~= nil, "stream global_egress must land in stream_meta_store")
+    assert_true(http_meta:get("global_egress_policy") == nil, "stream global_egress must not touch http meta_store")
+
+    _G.ngx = prev_ngx
+    resolver._reset_cache()
+end
+
+-- ============================================================================
+-- /admin/v1/health must return 503 when http or stream bootstrap is not ready
+-- ============================================================================
+do
+    local admin = require("admin")
+    local v = { version = "1.0", commit = "abc", build_time = "now" }
+
+    -- Both ready -> 200 ok
+    local code, body = admin._compute_health_payload("ready", "ready", 3, v)
+    assert_eq(code, 200, "ready/ready must return 200")
+    assert_eq(body.status, "ok", "ready/ready status must be ok")
+
+    -- Dev mode skipped -> 200 ok
+    code, body = admin._compute_health_payload("skipped", "skipped", 0, v)
+    assert_eq(code, 200, "skipped/skipped must return 200")
+    assert_eq(body.status, "ok", "skipped/skipped status must be ok")
+
+    -- Stream disabled (nil) with http ready -> 200 ok
+    code, body = admin._compute_health_payload("ready", nil, 1, v)
+    assert_eq(code, 200, "ready/nil must return 200")
+
+    -- HTTP pending / failed / unknown -> 503 not_ready
+    for _, st in ipairs({ "pending", "failed", "unknown" }) do
+        code, body = admin._compute_health_payload(st, "ready", 0, v)
+        assert_eq(code, 503, "http=" .. st .. " must return 503")
+        assert_eq(body.status, "not_ready", "http=" .. st .. " status must be not_ready")
+        assert_eq(body.bootstrap_status, st, "bootstrap_status preserved")
+    end
+
+    -- HTTP ready, stream unhealthy -> 503 not_ready
+    for _, sst in ipairs({ "pending", "failed", "unknown", "unreachable" }) do
+        code, body = admin._compute_health_payload("ready", sst, 1, v)
+        assert_eq(code, 503, "stream=" .. sst .. " must return 503")
+        assert_eq(body.status, "not_ready", "stream=" .. sst .. " status must be not_ready")
+        assert_eq(body.stream_bootstrap_status, sst, "stream_bootstrap_status preserved")
+    end
+end
+
+-- ============================================================================
+-- bootstrap failure must NOT call os.exit, must mark failed, and schedule retry
+-- ============================================================================
+do
+    local bootstrap_src = assert(io.open("lua/bootstrap.lua", "rb")):read("*a")
+    local bootstrap_code = bootstrap_src:gsub("%-%-[^\n]*", "")
+    assert_true(not bootstrap_code:find("os%.exit", 1),
+        "bootstrap.lua must not call os.exit (causes worker-0 respawn loop without failing /admin/v1/health)")
+
+    local function new_dict()
+        local data = {}
+        return {
+            get = function(_, k) return data[k] end,
+            set = function(_, k, v) data[k] = v; return true end,
+            delete = function(_, k) data[k] = nil end,
+        }
+    end
+
+    local prev_ngx = _G.ngx
+    local prev_http = package.loaded["resty.http"]
+    local meta = new_dict()
+    local pol  = new_dict()
+    local timers = {}
+    local sleeps = 0
+
+    _G.ngx = {
+        EMERG = 0, ERR = 1, WARN = 2, NOTICE = 3,
+        log = function() end,
+        sleep = function() sleeps = sleeps + 1 end,
+        time = function() return 1700000000 end,
+        config = { subsystem = "http" },
+        shared = { policy_store = pol, meta_store = meta },
+        timer = {
+            at = function(delay, fn)
+                timers[#timers + 1] = { delay = delay, fn = fn }
+                return true
+            end,
+        },
+    }
+
+    -- Stub resty.http to fail initially, then succeed on the scheduled retry.
+    local fail_mode = true
+    package.loaded["resty.http"] = {
+        new = function()
+            return {
+                set_timeouts = function() end,
+                request_uri = function()
+                    if fail_mode then
+                        return nil, "connection refused"
+                    end
+                    return {
+                        status = 200,
+                        body = '{"policies":{}}',
+                    }
+                end,
+            }
+        end,
+    }
+
+    local bs = require("bootstrap")
+    local ok, err = bs._fetch_and_load("http://127.0.0.1:9999/dump")
+    assert_true(not ok, "fetch should fail when upstream refuses")
+    assert_true(err ~= nil, "fetch failure should return error")
+    assert_eq(meta:get("bootstrap_status"), "failed", "bootstrap_status must be failed")
+    assert_eq(#timers, 1, "failed bootstrap must schedule background retry timer")
+    assert_true(timers[1].delay >= 1, "retry timer delay must be positive")
+    assert_true(sleeps >= 1, "bootstrap must sleep between backoff attempts")
+
+    -- Simulate Cubelet coming up before the retry timer fires.
+    fail_mode = false
+    timers[1].fn(false)
+    assert_eq(meta:get("bootstrap_status"), "ready", "retry timer must recover bootstrap_status to ready")
+
+    -- Structural error (non-object dump) also fails closed without crashing worker.
+    local aok, aerr = bs._apply("not-a-table")
+    assert_true(not aok, "non-object dump must fail closed")
+    assert_true(aerr ~= nil, "non-object dump must return error")
+    assert_eq(meta:get("bootstrap_status"), "failed", "non-object dump must set status=failed")
+
+    package.loaded["resty.http"] = prev_http
+    _G.ngx = prev_ngx
+end
 
 print("port_scheme_test: PASS")

@@ -356,19 +356,19 @@ local function iso8601_from_ngx_now()
     return string.format("%s.%03dZ", os.date("!%FT%T", sec), ms)
 end
 
-function _M.write_tls_handshake_event(sni, dst_ip, reason)
+function _M.write_tls_handshake_event(sni, dst_ip, reason, sandbox_ip, dst_port)
+    -- ngx.var.* is disabled in ssl_certificate_by_lua*, so callers MUST pass
+    -- sandbox_ip and dst_port from ngx.ssl (raw_client_addr / server_port).
     local rec = {
         ts         = iso8601_from_ngx_now(),
-        request_id = "tls-" .. tostring(ngx.var.connection or "0"),
+        request_id = "tls-" .. tostring(math.floor(ngx.now() * 1000)),
         event      = "tls_handshake",
         sandbox = {
-            src_ip = ngx.var.remote_addr,
+            src_ip = sandbox_ip,
         },
         conn = {
-            original_dst_ip = dst_ip,
-            -- server_port is available on the listening socket even
-            -- in ssl phase (it's the listener port we accepted on).
-            original_dst_port = tonumber(ngx.var.server_port) or 0,
+            original_dst_ip   = dst_ip,
+            original_dst_port = tonumber(dst_port) or 0,
         },
         tls = {
             sni = sni,

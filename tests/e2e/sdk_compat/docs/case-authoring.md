@@ -110,7 +110,7 @@ Capabilities (Cube-only unless noted):
 | Capability | Coverage |
 | --- | --- |
 | `network_allow_deny` / `network_public_access` | IP allow/deny, `allow_internet_access`, restrict public traffic (also on E2B where applicable) |
-| `network_dns_allow` | Domain `allow_out` + DNS learning, `*.` wildcards |
+| `network_dns_allow` | Domain `allow_out` (static port steering via CubeEgress), `*.` wildcards |
 | `network_always_denied` | Built-in deny of link-local / private CIDRs |
 | `network_l7_egress` | CubeEgress inject / first-match / deny / TLS MITM / SNI·host |
 | `network_mask_request_host` | `mask_request_host` rewrite |

@@ -3,9 +3,10 @@
 
 """Port- and protocol-scoped allow_out entries under deny-all.
 
-``"<ip>:<port>:tcp"`` / ``"<ip>:<port>:udp"`` open exactly that port and
-protocol to the host; every other port and protocol stays denied. A domain
-entry does the same for each address DNS learning resolves it to.
+IP targets use L4 syntax (``"<ip>:<port>:tcp"``, ``"<ip>:<port>:udp"``,
+``"<ip>:icmp"``) and open exactly that port/protocol directly via CubeVS NAT.
+Domain targets use L7/TLS scheme syntax (``"<domain>:<port>:http|https|tls"``)
+and statically steer only that TCP port to CubeEgress for SNI/Host enforcement.
 """
 
 from __future__ import annotations
@@ -13,11 +14,18 @@ from __future__ import annotations
 import os
 
 import pytest
-
 from adapters import create_adapter
 from framework.assertions import assert_command_ok
 from framework.capabilities import NETWORK_DNS_ALLOW, NETWORK_PORT_SCOPED
 from framework.cleanup import safe_kill
+from framework.l7_egress import (
+    L7_HTTP_TIMEOUT,
+    assert_http_blocked,
+    http_json_command,
+    is_mitm_ca_issuer,
+    l7_command_timeout,
+    tls_issuer_command,
+)
 from framework.network_probe import (
     ALTERNATE_TCP_TARGET_IP,
     assert_tcp_blocked,
@@ -35,7 +43,8 @@ OTHER_TCP_PORT = int(os.environ.get("SDK_E2E_PORT_SCOPED_OTHER_TCP_PORT", "443")
 # A host that answers ICMP echo without any policy.
 ICMP_TARGET_IP = os.environ.get("SDK_E2E_PORT_SCOPED_ICMP_TARGET_IP", TARGET_IP)
 DOMAIN = os.environ.get("SDK_E2E_DNS_ALLOW_DOMAIN", "example.com")
-DOMAIN_TCP_PORT = int(os.environ.get("SDK_E2E_DNS_ALLOW_TCP_PORT", "443"))
+BLOCKED_DOMAIN = os.environ.get("SDK_E2E_DNS_ALLOW_BLOCKED_DOMAIN", "one.one.one.one")
+DOMAIN_HTTPS_PORT = int(os.environ.get("SDK_E2E_DNS_ALLOW_TCP_PORT", "443"))
 DOMAIN_OTHER_TCP_PORT = int(os.environ.get("SDK_E2E_PORT_SCOPED_DOMAIN_OTHER_PORT", "80"))
 
 pytestmark = [
@@ -239,13 +248,45 @@ def test_ip_icmp_entry_opens_icmp_only(sdk_sandbox, sdk_e2e_config):
     assert_tcp_blocked(tcp, ICMP_TARGET_IP, 53)
 
 
+def _assert_https_reachable(sdk_sandbox, sdk_e2e_config, host: str, port: int) -> None:
+    timeout = max(sdk_e2e_config.network_probe_timeout, L7_HTTP_TIMEOUT)
+    url = f"https://{host}/" if port == 443 else f"https://{host}:{port}/"
+    result = sdk_sandbox.run_command(
+        http_json_command(url, timeout=timeout, attempts=3),
+        timeout=l7_command_timeout(sdk_e2e_config.command_timeout, request_timeout=timeout),
+    )
+    assert_command_ok(result)
+    first_line = result.stdout.splitlines()[0] if result.stdout else ""
+    assert first_line.startswith("STATUS:"), (
+        f"{url} should succeed; stdout={result.stdout[:300]!r} stderr={result.stderr[:200]!r}"
+    )
+    status = int(first_line.split(":", 1)[1])
+    assert status != 403 and status < 500, (
+        f"{url} returned unexpected status {status}; stdout={result.stdout[:300]!r}"
+    )
+
+
 @pytest.mark.requires_capability(NETWORK_DNS_ALLOW)
 @pytest.mark.sandbox_create_options(
     allow_internet_access=False,
-    network={"allow_out": [f"{DOMAIN}:{DOMAIN_TCP_PORT}:tcp"]},
+    network={"allow_out": [f"{DOMAIN}:{DOMAIN_HTTPS_PORT}:https"]},
 )
-def test_domain_tcp_port_entry_opens_only_that_port(sdk_sandbox, sdk_e2e_config):
+def test_domain_https_port_entry_opens_only_that_port(sdk_sandbox, sdk_e2e_config):
+    """``<domain>:<port>:https`` steers only that port to CubeEgress and enforces SNI/Host."""
     timeout = sdk_e2e_config.network_probe_timeout
+
+    _assert_https_reachable(sdk_sandbox, sdk_e2e_config, DOMAIN, DOMAIN_HTTPS_PORT)
+
+    blocked_url = (
+        f"https://{BLOCKED_DOMAIN}/"
+        if DOMAIN_HTTPS_PORT == 443
+        else f"https://{BLOCKED_DOMAIN}:{DOMAIN_HTTPS_PORT}/"
+    )
+    blocked_domain = sdk_sandbox.run_command(
+        http_json_command(blocked_url, timeout=L7_HTTP_TIMEOUT, attempts=1),
+        timeout=l7_command_timeout(sdk_e2e_config.command_timeout, attempts=1),
+    )
+    assert_http_blocked(blocked_domain, blocked_url)
 
     resolved = _run(sdk_sandbox, sdk_e2e_config, _resolve_command(DOMAIN))
     assert_command_ok(resolved)
@@ -253,13 +294,61 @@ def test_domain_tcp_port_entry_opens_only_that_port(sdk_sandbox, sdk_e2e_config)
     assert ip and not ip.startswith("ERROR:"), (
         f"{DOMAIN} should resolve; stdout={resolved.stdout!r}"
     )
-
-    allowed = _run(
-        sdk_sandbox,
-        sdk_e2e_config,
-        tcp_probe_command(host=ip, port=DOMAIN_TCP_PORT, timeout=timeout),
+    assert_tcp_blocked(
+        _run(
+            sdk_sandbox,
+            sdk_e2e_config,
+            tcp_probe_command(host=ip, port=DOMAIN_OTHER_TCP_PORT, timeout=timeout),
+        ),
+        ip,
+        DOMAIN_OTHER_TCP_PORT,
     )
-    assert_tcp_reachable(allowed, ip, DOMAIN_TCP_PORT)
+
+
+@pytest.mark.requires_capability(NETWORK_DNS_ALLOW)
+@pytest.mark.sandbox_create_options(
+    allow_internet_access=False,
+    network={"allow_out": [f"{DOMAIN}:{DOMAIN_HTTPS_PORT}:tls"]},
+)
+def test_domain_tls_port_entry_passthrough_without_mitm(sdk_sandbox, sdk_e2e_config):
+    """``<domain>:<port>:tls`` steers to stream SNI passthrough without MITM termination."""
+    timeout = sdk_e2e_config.network_probe_timeout
+
+    _assert_https_reachable(sdk_sandbox, sdk_e2e_config, DOMAIN, DOMAIN_HTTPS_PORT)
+
+    # Confirm the leaf cert is NOT issued by CubeEgress MITM CA (passthrough).
+    issuer_res = sdk_sandbox.run_command(
+        tls_issuer_command(DOMAIN, port=DOMAIN_HTTPS_PORT, timeout=L7_HTTP_TIMEOUT),
+        timeout=l7_command_timeout(sdk_e2e_config.command_timeout),
+    )
+    assert_command_ok(issuer_res)
+    line = issuer_res.stdout.strip()
+    assert line.startswith("ISSUER:") and not line.startswith("ISSUER:ERROR:"), (
+        f"expected peer leaf issuer from {DOMAIN}:{DOMAIN_HTTPS_PORT}; "
+        f"stdout={issuer_res.stdout!r} stderr={issuer_res.stderr!r}"
+    )
+    issuer = line[len("ISSUER:") :]
+    assert not is_mitm_ca_issuer(issuer), (
+        f"scheme=tls must pass through upstream cert without MITM; got issuer={issuer!r}"
+    )
+
+    blocked_url = (
+        f"https://{BLOCKED_DOMAIN}/"
+        if DOMAIN_HTTPS_PORT == 443
+        else f"https://{BLOCKED_DOMAIN}:{DOMAIN_HTTPS_PORT}/"
+    )
+    blocked_domain = sdk_sandbox.run_command(
+        http_json_command(blocked_url, timeout=L7_HTTP_TIMEOUT, attempts=1),
+        timeout=l7_command_timeout(sdk_e2e_config.command_timeout, attempts=1),
+    )
+    assert_http_blocked(blocked_domain, blocked_url)
+
+    resolved = _run(sdk_sandbox, sdk_e2e_config, _resolve_command(DOMAIN))
+    assert_command_ok(resolved)
+    ip = resolved.stdout.strip()
+    assert ip and not ip.startswith("ERROR:"), (
+        f"{DOMAIN} should resolve; stdout={resolved.stdout!r}"
+    )
     assert_tcp_blocked(
         _run(
             sdk_sandbox,
@@ -279,6 +368,11 @@ def test_domain_tcp_port_entry_opens_only_that_port(sdk_sandbox, sdk_e2e_config)
         "183.60.83.19:0:icmp",
         "183.60.83.0/24:53:udp",
         "183.60.83.19:99999:tcp",
+        "183.60.83.19:443:https",
+        "183.60.83.19:443:tls",
+        "example.com:443:tcp",
+        "example.com:53:udp",
+        "example.com:icmp",
     ],
 )
 def test_malformed_port_scoped_entry_is_rejected_at_create(sdk_backend, sdk_e2e_config, target):

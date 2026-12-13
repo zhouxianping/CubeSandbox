@@ -75,9 +75,20 @@ local _M = {}
 
 -- ---------- helpers ----------
 
-local function lower(s)
-    if type(s) ~= "string" then return nil end
-    return string.lower(s)
+-- Normalize a hostname/SNI/pattern for matching and Host==SNI comparison:
+-- lowercase and strip a single trailing dot (FQDN form). Reject empty values,
+-- multiple trailing dots ("evil.com.."), and whitespace/control characters.
+local function normalize_host(s)
+    if type(s) ~= "string" or s == "" then return nil end
+    if string.find(s, "[%s%c]") then return nil end
+    local norm = string.lower(s)
+    if string.sub(norm, -1) == "." then
+        norm = string.sub(norm, 1, -2)
+    end
+    if norm == "" or string.sub(norm, -1) == "." then
+        return nil
+    end
+    return norm
 end
 
 -- Strip an optional ":port" off an HTTP Host header for comparison.
@@ -99,15 +110,13 @@ local function suffix_match(s, suffix)
 end
 
 local function domain_match(pattern, value)
-    pattern = lower(pattern)
-    value = lower(value)
-    if not pattern or not value or value == "" then return false end
-    -- Standalone "*" matches any non-empty identity, including IP literals.
-    -- One trailing dot is ignored so "*." is the same token. This is not the
-    -- leading "*." wildcard, which still excludes the apex.
-    local star = pattern
-    if string.sub(star, -1) == "." then star = string.sub(star, 1, -2) end
-    if star == "*" then return true end
+    pattern = normalize_host(pattern)
+    value = normalize_host(value)
+    if not pattern or not value then return false end
+    -- Standalone "*" (and "*." after trailing-dot normalization) matches any
+    -- valid non-empty identity, including IP literals. This is not the leading
+    -- "*." wildcard, which still excludes the apex.
+    if pattern == "*" then return true end
     -- Match cubevs DNS allow semantics: only leading "*." is a wildcard,
     -- and it matches subdomains only, not the apex domain.
     if string.sub(pattern, 1, 2) == "*." and #pattern > 2 then
@@ -126,6 +135,77 @@ local function path_match(pattern, value)
         return string.sub(value, 1, #prefix) == prefix
     end
     return pattern == value
+end
+
+-- Returns true if the policy contains at least one rule with a path constraint.
+local function policy_has_path_rule(p)
+    if type(p) ~= "table" or type(p.rules) ~= "table" then
+        return false
+    end
+    for _, r in ipairs(p.rules) do
+        if type(r) == "table" and type(r.match) == "table" and r.match.path ~= nil then
+            return true
+        end
+    end
+    return false
+end
+
+-- Reject raw request paths that can cause parser differentials between nginx's
+-- normalized $uri (used by path_match) and the raw $request_uri forwarded by
+-- proxy_pass (e.g. Tomcat/Spring ";", IIS "\", double-encoding, dot segments,
+-- encoded slashes/dots, duplicate slashes). Only inspects the path before "?".
+local function check_raw_request_path(raw_uri)
+    if type(raw_uri) ~= "string" or raw_uri == "" then
+        return true, nil
+    end
+    local q = string.find(raw_uri, "?", 1, true)
+    local raw_path = q and string.sub(raw_uri, 1, q - 1) or raw_uri
+    if raw_path == "" or string.sub(raw_path, 1, 1) ~= "/" then
+        return false, "invalid_request_path"
+    end
+    if string.find(raw_path, "[%c]") then
+        return false, "ambiguous_path_control_char"
+    end
+    if string.find(raw_path, ";", 1, true) then
+        return false, "ambiguous_path_semicolon"
+    end
+    if string.find(raw_path, "\\", 1, true) then
+        return false, "ambiguous_path_backslash"
+    end
+    if string.find(raw_path, "//", 1, true) then
+        return false, "ambiguous_path_duplicate_slash"
+    end
+    if string.find(raw_path, "/./", 1, true)
+       or string.find(raw_path, "/../", 1, true)
+       or string.sub(raw_path, -2) == "/."
+       or string.sub(raw_path, -3) == "/.." then
+        return false, "ambiguous_path_dot_segment"
+    end
+    local idx = 1
+    while true do
+        local pos = string.find(raw_path, "%", idx, true)
+        if not pos then break end
+        local hex = string.sub(raw_path, pos + 1, pos + 2)
+        if #hex ~= 2 or not string.match(hex, "^[0-9A-Fa-f][0-9A-Fa-f]$") then
+            return false, "ambiguous_path_bad_encoding"
+        end
+        local lhex = string.lower(hex)
+        if lhex == "00" then
+            return false, "ambiguous_path_control_char"
+        elseif lhex == "2f" then
+            return false, "ambiguous_path_encoded_slash"
+        elseif lhex == "5c" then
+            return false, "ambiguous_path_backslash"
+        elseif lhex == "3b" then
+            return false, "ambiguous_path_semicolon"
+        elseif lhex == "2e" then
+            return false, "ambiguous_path_encoded_dot"
+        elseif lhex == "25" then
+            return false, "ambiguous_path_double_encoding"
+        end
+        idx = pos + 3
+    end
+    return true, nil
 end
 
 -- ---------- match evaluation ----------
@@ -226,14 +306,16 @@ local function inject_gates(ctx)
     --   present — an empty Host on an otherwise-matched inject rule is
     --   a misconfig / smuggling attempt and drops the inject.
     if ctx.scheme == "https" then
-        if not ctx.sni or not ctx.host then
+        local norm_sni = normalize_host(ctx.sni)
+        local norm_host = normalize_host(ctx.host)
+        if not norm_sni or not norm_host then
             return false, "g4_missing_sni_or_host", true
         end
-        if string.lower(ctx.sni) ~= string.lower(ctx.host) then
+        if norm_sni ~= norm_host then
             return false, "g4_host_sni_mismatch", true
         end
     else  -- ctx.scheme == "http"
-        if not ctx.host or ctx.host == "" then
+        if not normalize_host(ctx.host) then
             return false, "g4_missing_host", true
         end
     end
@@ -307,12 +389,17 @@ end
 
 local function build_ctx()
     local dst_ip = ngx.var.server_addr
+    local raw_sni = ngx.var.ssl_server_name    -- nil for :8080 plain HTTP
+    local raw_host = host_without_port(ngx.var.http_host)
     return {
         sandbox_ip   = ngx.var.remote_addr,
-        sni          = ngx.var.ssl_server_name,    -- nil for :8080 plain HTTP
-        host         = host_without_port(ngx.var.http_host),
+        raw_sni      = raw_sni,
+        raw_host     = raw_host,
+        sni          = normalize_host(raw_sni),
+        host         = normalize_host(raw_host),
         method       = ngx.var.request_method,
         path         = ngx.var.uri,
+        raw_uri      = ngx.var.request_uri,
         dst_ip       = dst_ip,
         -- dst_port is the original sandbox-side destination port preserved
         -- by TPROXY. In an IP_TRANSPARENT listener, nginx's $server_port is
@@ -361,27 +448,29 @@ local function allow(decision, p)
     -- smuggle Host=B inside a TLS connection negotiated with SNI=A.
     local target_host
     if decision.scheme == "https" then
-        if decision.sni and decision.sni ~= "" then
-            if not decision.host or decision.host == "" or
-               string.lower(decision.sni) ~= string.lower(decision.host) then
+        local norm_sni = normalize_host(decision.sni)
+        local norm_host = normalize_host(decision.host)
+        if norm_sni then
+            if not norm_host or norm_sni ~= norm_host then
                 decision.security_event = true
                 return deny("host_sni_mismatch", decision)
             end
-            target_host = decision.sni
-        elseif decision.host and upstream_resolver._is_ip_literal(decision.host) and
-               decision.host == decision.dst_ip then
+            target_host = norm_sni
+        elseif norm_host and upstream_resolver._is_ip_literal(norm_host) and
+               norm_host == decision.dst_ip then
             -- Explicit IP-literal HTTPS without SNI (e.g. https://1.2.3.4).
-            target_host = decision.host
+            target_host = norm_host
         else
             decision.security_event = true
             return deny("missing_sni_or_host", decision)
         end
     else  -- http
-        if not decision.host or decision.host == "" then
+        local norm_host = normalize_host(decision.host)
+        if not norm_host then
             decision.security_event = true
             return deny("missing_host", decision)
         end
-        target_host = decision.host
+        target_host = norm_host
     end
 
     -- Resolve the authorized domain via CubeEgress's own trusted DNS and
@@ -543,6 +632,22 @@ function _M.decide()
 
     decision.policy_id = p.policy_id
 
+    if ctx.raw_sni ~= nil and ctx.raw_sni ~= "" and not ctx.sni then
+        decision.security_event = true
+        return deny("invalid_sni", decision)
+    end
+    if ctx.raw_host ~= nil and ctx.raw_host ~= "" and not ctx.host then
+        decision.security_event = true
+        return deny("invalid_host", decision)
+    end
+    if policy_has_path_rule(p) then
+        local path_ok, path_err = check_raw_request_path(ctx.raw_uri)
+        if not path_ok then
+            decision.security_event = true
+            return deny(path_err, decision)
+        end
+    end
+
     for _, r in ipairs(p.rules or {}) do
         if rule_matches(r.match, ctx, r.action ~= nil and r.action.allow == true) then
             decision.rule_id     = r.id
@@ -568,8 +673,13 @@ local function precheck_sni_with_policy(p, sni, dst_ip, dst_port)
     if type(p) ~= "table" or type(p.rules) ~= "table" then
         return false, "no_policy_for_sandbox"
     end
-    local identity = (type(sni) == "string" and sni ~= "") and sni or nil
-    if not identity then
+    local identity
+    if type(sni) == "string" and sni ~= "" then
+        identity = normalize_host(sni)
+        if not identity then
+            return false, "invalid_sni"
+        end
+    else
         -- Allow no-SNI TLS handshake only if an explicit IP-literal rule matches dst_ip.
         if type(dst_ip) ~= "string" or dst_ip == "" then
             return false, "missing_sni"
@@ -633,6 +743,10 @@ function _M.precheck_sni(sandbox_ip, sni, dst_ip, dst_port)
 end
 
 -- Exposed for unit-testing in isolation.
+_M._normalize_host           = normalize_host
+_M._domain_match             = domain_match
+_M._policy_has_path_rule     = policy_has_path_rule
+_M._check_raw_request_path   = check_raw_request_path
 _M._rule_matches             = rule_matches
 _M._precheck_sni_with_policy = precheck_sni_with_policy
 

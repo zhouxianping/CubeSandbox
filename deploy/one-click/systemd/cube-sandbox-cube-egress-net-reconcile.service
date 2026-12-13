@@ -1,0 +1,18 @@
+[Unit]
+Description=Reconcile Cube Sandbox cube-egress host network rules (TPROXY + ip rule + FORWARD DROP)
+After=network-online.target cube-sandbox-cubelet.service cube-sandbox-cube-egress-net.service
+BindsTo=cube-sandbox-cube-egress-net.service
+ConditionPathExists=/usr/local/services/cubetoolbox/.one-click.env
+
+[Service]
+Type=oneshot
+# RemainAfterExit is intentionally omitted (default no) so each timer tick or
+# cube-egress restart re-runs cube-egress-net-start.sh idempotently to self-heal
+# rules wiped by host firewall reloads or interface recreation.
+User=root
+WorkingDirectory=/usr/local/services/cubetoolbox
+EnvironmentFile=-/usr/local/services/cubetoolbox/.one-click.env
+# Keep reconcile ticks bounded even if cube-dev is transiently absent.
+Environment=CUBE_EGRESS_NET_WAIT_TIMEOUT=5
+Environment=CUBE_EGRESS_NET_INIT_RETRIES=1
+ExecStart=/usr/local/services/cubetoolbox/scripts/systemd/cube-egress-net-start.sh

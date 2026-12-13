@@ -231,6 +231,9 @@ func newProductionControllerDeps(cfg Config) (networkControllerDeps, error) {
 	if err != nil {
 		return networkControllerDeps{}, err
 	}
+	if err := systemnet.EnsureCubeDevForwardDrop(cubeDev); err != nil {
+		return networkControllerDeps{}, err
+	}
 	if err := systemnet.EnsureRouteToCubeDev(cfg.CIDR, cubeDev); err != nil {
 		return networkControllerDeps{}, err
 	}

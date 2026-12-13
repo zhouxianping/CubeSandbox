@@ -25,7 +25,7 @@ Topology notes
   can reach that is not the node IP".
 * Plaintext HTTP legs are used on purpose: they need no TLS interception CA, so
   they pass in any cluster that runs CubeEgress. The public :80 leg is resolved
-  by the test host and pinned with curl ``--resolve`` so guest DNS learning is
+  by the test host and pinned with curl ``--resolve`` so guest DNS resolution is
   tested independently in ``test_dns_allow.py``.
 * HTTPS custom-port legs require the sandbox image to trust the interception CA
   and are also covered by
@@ -504,6 +504,7 @@ def test_l7_custom_port_rejects_subnet_host(
                     "test_case": "l7_custom_port_subnet_host",
                 },
                 create_options={
+                    "allow_internet_access": False,
                     "network": {
                         "rules": [
                             {
@@ -515,7 +516,7 @@ def test_l7_custom_port_rejects_subnet_host(
                                 "action": {"allow": True},
                             }
                         ]
-                    }
+                    },
                 },
             )
         message = str(exc_info.value).lower()
