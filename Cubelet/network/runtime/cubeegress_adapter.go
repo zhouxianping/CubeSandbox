@@ -247,7 +247,7 @@ func (s *NetworkController) DumpEgressPolicies(_ context.Context) (map[string]ma
 func (s *NetworkController) DumpGlobalEgressPolicy(_ context.Context) (*cubeegress.GlobalEgressInput, error) {
 	s.globalEgressSyncMu.Lock()
 	defer s.globalEgressSyncMu.Unlock()
-	if !s.globalEgressLastSynced {
+	if !s.globalEgressHasApplied {
 		return nil, nil
 	}
 	allowOut := make([]string, len(s.globalEgressLastOpts.AllowOut))

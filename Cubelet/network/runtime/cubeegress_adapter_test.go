@@ -14,19 +14,19 @@ import (
 )
 
 type fakeCubeEgressAdapter struct {
-	configured        bool
-	putErr            error
-	putErrs           []error
-	putGlobalErr      error
-	putGlobalErrs     []error
-	deleteErr         error
-	verifyErr         error
-	putCalls          int
-	putGlobalCalls    int
-	lastGlobalPolicy  *cubeegress.GlobalEgressInput
-	deleteCalls       int
-	verifyCalls       int
-	recorder          *createOrderRecorder
+	configured       bool
+	putErr           error
+	putErrs          []error
+	putGlobalErr     error
+	putGlobalErrs    []error
+	deleteErr        error
+	verifyErr        error
+	putCalls         int
+	putGlobalCalls   int
+	lastGlobalPolicy *cubeegress.GlobalEgressInput
+	deleteCalls      int
+	verifyCalls      int
+	recorder         *createOrderRecorder
 }
 
 func (f *fakeCubeEgressAdapter) Configured() bool {
@@ -65,8 +65,8 @@ func (f *fakeCubeEgressAdapter) VerifyPolicyAbsent(_ context.Context, _ string) 
 func (f *fakeCubeEgressAdapter) PutGlobalEgress(_ context.Context, in cubeegress.GlobalEgressInput) error {
 	f.putGlobalCalls++
 	cp := cubeegress.GlobalEgressInput{
-		AllowOut: append([]string(nil), in.AllowOut...),
-		DenyOut:  append([]string(nil), in.DenyOut...),
+		AllowOut: append([]string{}, in.AllowOut...),
+		DenyOut:  append([]string{}, in.DenyOut...),
 	}
 	f.lastGlobalPolicy = &cp
 	if len(f.putGlobalErrs) > 0 {
