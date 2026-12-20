@@ -22,8 +22,10 @@ Topology notes
   points the sandbox egress at ``SDK_E2E_L7_TARGET_HOST`` (a host IP reachable
   from sandboxes, e.g. the bridge the sandbox pod attaches to). Set that env var
   or the test is skipped — there is no portable default for "an IP the sandbox
-  can reach that is not the node IP". Exercise both an IP literal and a
-  reserved ``.test`` Host on the same IP. Only the guest selects the address.
+  can reach that is not the node IP". Exercise both an IP literal and a domain
+  Host on the same IP. The guest still dials the origin IP. A domain Host must
+  resolve in CubeEgress to that origin; reserved ``.test`` names have no A
+  record and fail closed.
 * Plaintext HTTP legs are used on purpose: they need no TLS interception CA, so
   they pass in any cluster that runs CubeEgress. The public :80 leg is resolved
   by the test host and pinned with curl ``--resolve`` so guest DNS resolution is
@@ -302,6 +304,20 @@ def test_scheme_only_probe_retries_resolution(monkeypatch: pytest.MonkeyPatch) -
     assert _resolve_default_host_ipv4() == ("93.184.216.34",)
 
 
+def _sslip_name(prefix: str, ip: str) -> str:
+    return f"{prefix}.{ip}.sslip.io"
+
+
+def _require_origin_dns(name: str, ip: str) -> None:
+    try:
+        addrinfo = socket.getaddrinfo(name, 80, family=socket.AF_INET, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        pytest.skip(f"CubeEgress must resolve {name} to the local origin {ip}: {exc}")
+    addresses = {sockaddr[0] for family, _, _, _, sockaddr in addrinfo if family == socket.AF_INET}
+    if ip not in addresses:
+        pytest.skip(f"{name} resolved to {sorted(addresses)}, expected origin {ip}")
+
+
 def _l7_rules_custom_https(host: str, port: int) -> list[dict]:
     return [
         {
@@ -313,18 +329,21 @@ def _l7_rules_custom_https(host: str, port: int) -> list[dict]:
 
 
 @pytest.mark.requires_capability(NETWORK_L7_CUSTOM_PORT)
-@pytest.mark.parametrize("domain", [None, "echo.example.test"], ids=["ip", "original-destination"])
+@pytest.mark.parametrize("use_domain", [False, True], ids=["ip", "domain-host"])
 def test_l7_custom_port_injects_marker_on_custom_http_port(
     sdk_backend: str,
     sdk_e2e_config: SdkE2EConfig,
     l7_echo_server: tuple[str, int],
-    domain: str | None,
+    use_domain: bool,
 ):
     """A (host, port, scheme=http) rule intercepts a non-standard egress port
     and injects the rule's credential header; the echo reflects it back."""
     _skip_without_capability(sdk_backend)
     target_host, http_port = l7_echo_server
-    host = domain or target_host
+    host = target_host
+    if use_domain:
+        host = _sslip_name("echo", target_host)
+        _require_origin_dns(host, target_host)
 
     adapter = None
     try:
@@ -342,8 +361,8 @@ def test_l7_custom_port_injects_marker_on_custom_http_port(
             },
         )
 
-        # The reserved name has no public DNS record. The proxy must match
-        # Host but forward to the guest's original socket destination.
+        # Dial the origin IP. A domain Host is authorized by name, then
+        # CubeEgress resolves it back to the same origin on the original port.
         url = f"http://{target_host}:{http_port}/headers"
         authority = f"{host}:{http_port}"
         result = adapter.run_command(

@@ -110,7 +110,7 @@ Capabilities (Cube-only unless noted):
 | Capability | Coverage |
 | --- | --- |
 | `network_allow_deny` / `network_public_access` | IP allow/deny, `allow_internet_access`, restrict public traffic (also on E2B where applicable) |
-| `network_dns_allow` | Domain `allow_out` (static port steering via CubeEgress), `*.` wildcards |
+| `network_dns_allow` | Domain `allow_out` (static port steering via CubeEgress), `*.` wildcards, independent CubeEgress resolution and DNS fail-closed |
 | `network_always_denied` | Configured global deny overrides sandbox grants. Set `SDK_E2E_ALWAYS_DENIED_LINK_LOCAL_IP` or `SDK_E2E_ALWAYS_DENIED_PRIVATE_IP` to an otherwise reachable listener covered by the enabled node denylist (`SDK_E2E_ALWAYS_DENIED_PORT`, default 80). Skipped without a target. |
 | `network_l7_egress` | CubeEgress inject / first-match / deny / TLS MITM / SNI·host |
 | `network_mask_request_host` | `mask_request_host` rewrite |
@@ -123,13 +123,23 @@ Pass L7 `rules` as wire-shaped dicts in `sandbox_create_options` (no SDK
 import in shared cases). Inject secrets must be test-only placeholders —
 never commit real credentials.
 
-CubeEgress checks Host/SNI but connects to the guest's original destination
-IP and port for HTTP, TLS passthrough and HTTPS MITM. It does not resolve the
-name again. To test a local HTTP origin, connect to its IP and set `Host`
-explicitly. Cases that look up names in the guest need working DNS. If the template image
+CubeEgress authorizes Host/SNI, then by default resolves an authorized DNS
+name and connects to an A record on the original port. IP fallback and IPv4
+literal Hosts keep the guest's original destination. DNS failure returns 502
+for HTTP/MITM or closes TLS passthrough. To test a local HTTP origin, dial
+its IP. If the case also sends a domain Host or SNI, that name must resolve
+in CubeEgress to the origin, for example `echo.<origin-ip>.sslip.io`. A
+reserved `.test` name with no A record fails closed. sslip names that map
+back to the same origin only prove that CubeEgress can resolve a name; they
+do not prove independent resolution. Prove that by dialing a non-origin IPv4
+such as `192.0.2.1` with an authorized Host or SNI. Prove fail-closed DNS by
+authorizing an unresolvable name and dialing a reachable origin IPv4, then
+requiring HTTP 502 or a closed HTTPS passthrough. Use `attempts=1` for those
+502 checks so retries do not treat DNS failure as a transient success path.
+Cases that look up names in the guest need working DNS. If the template image
 default resolver is unreachable in your lab, rebuild the template with
-`dns=[...]` or set `SDK_E2E_GUEST_DNS` for module-provisioned templates
-(for example `test_template_network_merge.py`).
+`dns=[...]` or set `SDK_E2E_GUEST_DNS` for module-provisioned templates (for
+example `test_template_network_merge.py`).
 
 ## Lifecycle and cleanup
 

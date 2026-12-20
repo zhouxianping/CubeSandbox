@@ -10,6 +10,8 @@ CubeEgress; policy updates must revoke idle streams and remove stale steering.
 The listener runs in this process, so the test must execute on the sandbox
 node (one-click single node). Set SDK_E2E_NODE_IP when the default-route
 source is not the node NIC address. The case skips when cube-dev is absent.
+The guest dials the node IP. Domain grants use origin.<node-ip>.sslip.io so
+CubeEgress can resolve the authorized name back to that origin.
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ import ipaddress
 import json
 import re
 import shutil
+import socket
 import ssl
 import subprocess
 import threading
@@ -56,7 +59,23 @@ from framework.network_probe import (
 
 INJECT_HEADER = "X-Cube-Node-Local"
 INJECT_SECRET = f"e2e-node-local-{uuid.uuid4().hex[:12]}"
-ORIGIN_HOST = "origin.node-local.test"
+
+
+def _origin_host(ip: str) -> str:
+    # CubeEgress resolves authorized names itself. Embed the node IP so the
+    # proxy A record lands on the local origin the guest dials by address.
+    return f"origin.{ip}.sslip.io"
+
+
+def _require_origin_dns(name: str, ip: str) -> None:
+    try:
+        addrinfo = socket.getaddrinfo(name, 80, family=socket.AF_INET, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        pytest.skip(f"CubeEgress must resolve {name} to the node origin {ip}: {exc}")
+    addresses = {sockaddr[0] for family, _, _, _, sockaddr in addrinfo if family == socket.AF_INET}
+    if ip not in addresses:
+        pytest.skip(f"{name} resolved to {sorted(addresses)}, expected origin {ip}")
+
 
 pytestmark = [
     pytest.mark.e2e,
@@ -307,6 +326,7 @@ def test_node_local_direct_tcp_udp(
 @dataclass
 class _Origin:
     ip: str
+    host: str
     network: ipaddress.IPv4Network
     port: int
     scheme: str
@@ -317,7 +337,7 @@ class _Origin:
         self, adapter, *, no_sni: bool = False, blocked: bool = False, ready: str | None = None
     ) -> str:
         """Dial the original IP, independent of guest DNS and HTTP proxy settings."""
-        host = self.ip if no_sni else ORIGIN_HOST
+        host = self.ip if no_sni else self.host
         timeout = self.config.network_probe_timeout
         command = f"""python3 - <<'PY'
 import http.client, json, ssl
@@ -369,6 +389,8 @@ def node_origin(request, sdk_backend, sdk_e2e_config, tmp_path: Path) -> Iterato
     _require(sdk_backend, NETWORK_NODE_LOCAL, NETWORK_DYNAMIC_UPDATE)
     network = _cube_dev_network()
     ip = node_ipv4()
+    host = _origin_host(ip)
+    _require_origin_dns(host, ip)
     scheme = getattr(request, "param", "https")
     tls, cert = None, ""
     if scheme == "https":
@@ -378,7 +400,7 @@ def node_origin(request, sdk_backend, sdk_e2e_config, tmp_path: Path) -> Iterato
         subprocess.run(
             [
                 "openssl", "req", "-newkey", "rsa:2048", "-nodes", "-x509", "-days", "1",
-                "-subj", f"/CN={ORIGIN_HOST}", "-addext", f"subjectAltName=DNS:{ORIGIN_HOST},IP:{ip}",
+                "-subj", f"/CN={host}", "-addext", f"subjectAltName=DNS:{host},IP:{ip}",
                 "-keyout", key, "-out", pem,
             ],
             check=True, capture_output=True, timeout=sdk_e2e_config.command_timeout,
@@ -387,7 +409,7 @@ def node_origin(request, sdk_backend, sdk_e2e_config, tmp_path: Path) -> Iterato
         tls.load_cert_chain(pem, key)
         cert = pem.read_text()
     with _http_server(tls) as port:
-        yield _Origin(ip, network, port, scheme, cert, sdk_e2e_config)
+        yield _Origin(ip, host, network, port, scheme, cert, sdk_e2e_config)
 
 
 @pytest.fixture
@@ -450,7 +472,7 @@ def test_node_local_remove_last_domain_restores_direct(default_origin, sdk_sandb
         network={
             "allow_internet_access": False,
             "deny_out": ["0.0.0.0/0"],
-            "allow_out": [f"{ORIGIN_HOST}:{origin.port}:{origin.scheme}"],
+            "allow_out": [f"{origin.host}:{origin.port}:{origin.scheme}"],
         }
     )
     proxied = origin.probe(sdk_sandbox)

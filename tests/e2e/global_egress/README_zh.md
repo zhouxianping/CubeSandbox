@@ -8,6 +8,7 @@
 - `test_dataplane.py` — 全局黑名单优先级、开关、通过省略列表、`null`、`[]` 或删除策略解除已有拦截、非法热更新及修正、存量 TCP 会话撤销、UDP/TCP/ICMP、按需 DNS 放行、L7 和超过八个端口的静态 IP 放行。可选用例覆盖运维放行、自定义 DNS 和升级。
   牵引 HTTP 用例要求拦截前和解除后均返回 200 且回显注入标记。命中 `global_deny_out` 时只接受传输层错误（`ERROR:`），即使返回 HTTP 403 也判为失败。
 - `test_port_limits.py` — 动态更新域名放行和 L7 规则后，验证九个端口均被牵引。
+- `test_proxy_dns.py` — 在计算节点热加载 `common.cube_egress_dns_enabled`。用例等到 `GET /admin/v1/ready` 的 `dns_enabled` 与 `stream_dns_enabled` 一致后，验证新请求在 CubeEgress 独立解析和沿用原目的地址之间切换。teardown 恢复 `conf.yaml`。请勿在同一节点上并发执行该用例。
 
 ## 运行前置条件
 
@@ -17,6 +18,7 @@
 - `CUBE_TEMPLATE_ID` 指向带 Python 3、使用平台 DNS、无预设网络规则的可用模板。平台 DNS 用例会先清空 `global_deny_out`，再用联网沙箱解析 `dns.google` 建立基线。首个 IPv4 解析器需响应 UDP/53 并接受 TCP/53 连接。离线沙箱仅在有域名策略时自动放行这两个端口，全局拒绝仍优先。域名放行测试要求 `GET https://example.com/` 返回 2xx 或 3xx。撤销授权后，验证沙箱在该连接中使用的目标 IPv4 地址的 TCP/443 已被阻断。
 - 本地流量测试需在计算节点运行，或将 `SDK_E2E_NODE_IP` 设为沙箱能访问的测试机 IPv4。允许沙箱访问测试机临时监听的 TCP/UDP 端口并允许 ICMP 回显。ICMP 用例需要沙箱内有支持 `-e` 的 `iputils ping`。
 - 修改 `Cubelet/dynamicconf/conf.yaml` 的用例会备份并在 teardown 中自动恢复原始配置，**请勿使用 `-n` 对同一节点并发执行**。
+- `test_proxy_dns.py` 还需要 CubeEgress 能访问公网 HTTP/HTTPS、本机 `GET /admin/v1/ready`，以及用例关闭黑名单后 `192.0.2.1` 不被拦截。
 - CubeAPI 开启认证时设置 `CUBE_API_KEY`。`CUBE_PYTHON_SDK_PATH` 可指定 Python SDK 目录，默认使用仓库的 `sdk/python`。
 - 修改前、写入有效配置后和恢复时，测试轮询 `global_deny_out` 直到实际 CIDR 与预期一致。`GLOBAL_EGRESS_RELOAD_TIMEOUT` 默认 `30` 秒。非法配置用例会持续检查至少一个完整的 10 秒文件检查周期。`GLOBAL_EGRESS_PROBE_TIMEOUT` 控制优先级用例的 TCP 探测超时（默认 `5` 秒）。
 
@@ -56,4 +58,8 @@ python3 -m pytest --run-e2e -rs
 
 异常时由钩子负责恢复服务及调度。需安装 `openssl`，并允许通过 `cubevsmapdump` 读取 `allow_out_v3`、读取 Cubelet 快照（`CUBELET_NETWORK_STATE_DIR`，默认 `/dev/shm/cubelet/network-runtime/state`）、bootstrap 快照（`CUBE_EGRESS_BOOTSTRAP_URL`，默认 `http://127.0.0.1:9998/v1/policies/dump`）及 CubeEgress 管理接口（`CUBE_EGRESS_ADMIN_URL`，默认 `http://127.0.0.1:9091`）。
 
-更新失败后，代理恢复、Cubelet 重启及第一次克隆均应保留旧策略。显式重试只应递增一次版本，第二个克隆继承新策略，第一个克隆不受影响，重复提交应保持幂等。用例核对 API、落盘状态、bootstrap、HTTP/stream 版本、TAP 引流和本地 HTTP/HTTPS 流量。
+更新失败后，代理恢复、Cubelet 重启及第一次克隆均应保留旧策略。显式重试只应递增一次版本，第二个克隆继承新策略，第一个克隆不受影响，重复提交应保持幂等。用例核对 API、落盘状态、bootstrap、HTTP/stream 版本、TAP 引流和本地 HTTP/HTTPS 流量。guest 直连节点 IP；Host/SNI 使用 `before.<节点IP>.sslip.io` 和 `after.<节点IP>.sslip.io`，CubeEgress 须能把它们解析回该源站。
+
+### CubeEgress DNS 开关
+
+`test_dns_switch_hot_reload` 修改 `common.cube_egress_dns_enabled`，并使用与恢复用例相同的本机管理地址（`CUBE_EGRESS_ADMIN_URL`，默认 `http://127.0.0.1:9091`）。计算节点和 CubeEgress 须能在 TCP/80 与 TCP/443 上解析 `SDK_E2E_DNS_ALLOW_DOMAIN`（默认 `example.com`），且不能解析 `SDK_E2E_PROXY_DNS_MISSING_HOST`（默认 `cube-e2e-nx.invalid`）。DNS 开启时，guest 拨向 `SDK_E2E_PROXY_DNS_PIN_IP`（默认 `192.0.2.1`），并发送获准的 Host 或 SNI；请求成功说明 CubeEgress 没有使用该不可达目的地址。同一获准名称配上缺失 Host 时，即使 guest 拨向源站真实 IPv4，HTTP 也须返回 502，HTTPS 透传须关闭。开关改为 `false` 后，这些固定地址探测须失败，缺失 Host 则应到达源站。用例先清空节点黑名单，避免固定地址在牵引前被拒绝，再恢复 `conf.yaml`。

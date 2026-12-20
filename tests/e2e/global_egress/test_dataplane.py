@@ -14,6 +14,7 @@ import ipaddress
 import json
 import os
 import re
+import socket
 import socketserver
 import ssl
 import subprocess
@@ -296,12 +297,32 @@ PY"""
             )
 
 
+def _recovery_hosts(node_ip: str) -> tuple[str, str]:
+    # CubeEgress resolves authorized names. These sslip.io names return the
+    # local origin the guest dials by node IP; reserved .test names have no A record.
+    return (f"before.{node_ip}.sslip.io", f"after.{node_ip}.sslip.io")
+
+
+def _require_origin_dns(name: str, ip: str) -> None:
+    try:
+        addrinfo = socket.getaddrinfo(name, 80, family=socket.AF_INET, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        pytest.skip(f"CubeEgress must resolve {name} to the local origin {ip}: {exc}")
+    addresses = {sockaddr[0] for family, _, _, _, sockaddr in addrinfo if family == socket.AF_INET}
+    if ip not in addresses:
+        pytest.skip(f"{name} resolved to {sorted(addresses)}, expected origin {ip}")
+
+
 @pytest.fixture
 def recovery_origins(node_ip, tmp_path):
+    hosts = _recovery_hosts(node_ip)
+    for name in hosts:
+        _require_origin_dns(name, node_ip)
     cert, key = tmp_path / "origin.pem", tmp_path / "origin.key"
+    san = ",".join(f"DNS:{name}" for name in hosts)
     subprocess.run([
         "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-        "-subj", "/CN=*.example.test", "-addext", "subjectAltName=DNS:*.example.test",
+        "-subj", f"/CN={hosts[0]}", "-addext", f"subjectAltName={san}",
         "-keyout", key, "-out", cert,
     ], check=True, capture_output=True, timeout=30)
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -326,7 +347,7 @@ def test_policy_recovery_and_clone(sandboxes, node_ip, recovery_origins) -> None
     state_dir = Path(os.getenv("CUBELET_NETWORK_STATE_DIR", "/dev/shm/cubelet/network-runtime/state"))
     admin = os.getenv("CUBE_EGRESS_ADMIN_URL", "http://127.0.0.1:9091").rstrip("/")
     dump = os.getenv("CUBE_EGRESS_BOOTSTRAP_URL", "http://127.0.0.1:9998/v1/policies/dump")
-    hosts = ("before.example.test", "after.example.test")
+    hosts = _recovery_hosts(node_ip)
     port, https_port, ca = recovery_origins
     # The extra port switches from an IP grant to an HTTP steering entry.
     old = [f"{hosts[0]}:{https_port}:https", f"{node_ip}:{port}:tcp"]

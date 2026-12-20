@@ -114,6 +114,14 @@ pytest --run-e2e -m "lifecycle and slow"
 `cases/network/test_dns_allow.py`（`network_dns_allow`，仅 CubeSandbox）
 在 deny-all 下检查 IPv4 解析和 HTTP Host 或 TLS SNI，不能只看 TCP 是否连通。
 精确域名放行不覆盖无关域名；`*.example.com` 放行子域名，拒绝根域名和无关域名。
+这些探测仍拨向 guest 解析到的地址。`cases/network/test_l7_proxy_dns.py` 再把
+目的地址固定为 TEST-NET IPv4（默认 `192.0.2.1`），同时发送获准的 Host 或 SNI。
+请求成功说明 CubeEgress 解析了该名称，而没有使用 guest 拨号地址。另一用例把
+无法解析的名称（`SDK_E2E_PROXY_DNS_MISSING_HOST`，默认 `cube-e2e-nx.invalid`）
+授权后拨向 `SDK_E2E_DNS_ALLOW_DOMAIN` 的真实 IPv4：HTTP 须返回 502，HTTPS
+透传须关闭。只固定一个不可达地址不够，因为回退到原目的地址时同样会失败。
+这两个用例假定节点默认 `common.cube_egress_dns_enabled: true`。测试机无法解析
+获准域名，或缺失名称意外可解析时跳过。节点黑名单启用时，不得覆盖该固定地址。
 
 `cases/network/test_port_scoped_allow.py`（`network_port_scoped`，两种 SDK）
 在 deny-all 下用节点本地 TCP、UDP、ICMP 验证主机、端口和协议隔离。创建时拒绝
@@ -189,7 +197,8 @@ deny-all，仅用 `rules` 完整替换策略则清除两者。只有 `allow_out`
 `cube-dev` 和 `ip`，可用 `SDK_E2E_NODE_IP` 指定默认路由以外的节点地址）。
 在线更新用例使用临时端口和沙箱内的 Python 3（空闲连接用例还用 `mktemp`
 创建就绪标记文件）。TLS 用例在测试节点上通过 `openssl req -addext` 生成
-仅供探测客户端信任的证书。无需公网 DNS 或外部服务，节点级策略不能覆盖
+仅供探测客户端信任的证书。guest 直连节点 IP。域名授权用例使用
+`origin.<节点IP>.sslip.io`，CubeEgress 须能把它解析回该源站。节点级策略不能覆盖
 待测的沙箱策略。
 
 - 通过 TCP/UDP、ICMP 验证节点直连，通过节点 IP 的 HTTP 规则验证 CubeEgress 注入请求头。
@@ -219,8 +228,9 @@ deny-all，仅用 `rules` 完整替换策略则清除两者。只有 `allow_out`
 可达站点，避免把上游握手失败误判为策略拒绝。
 
 `cases/network/test_l7_custom_port.py` 验证 HTTP 默认端口 80，拒绝指定端口却省略
-scheme 或使用子网作为 Host 的规则。分别用 IP 和 `echo.example.test` 作为
-Host 请求同一本地 HTTP 服务，核对回显的 Host 和注入标记。HTTPS 用例单独核对
+scheme 或使用子网作为 Host 的规则。guest 按 IP 访问同一本地 HTTP 服务，分别用
+IP 和 `echo.<源站IP>.sslip.io` 作为 Host，核对回显的 Host 和注入标记。
+CubeEgress 将域名 Host 解析回同一源站。HTTPS 用例单独核对
 MITM 签发者，仅对瞬时错误启动新 curl 进程重试，失败时报告各次结果。
 
 `cases/framework/test_l7_egress_retry.py` 是本地 `framework` 测试，不是实机 E2E。

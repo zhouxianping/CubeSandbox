@@ -124,7 +124,19 @@ These scenarios require Code Interpreter support and validate normalized `CodeRe
 `cases/network/test_dns_allow.py` (`network_dns_allow`, CubeSandbox only)
 checks IPv4 resolution and HTTP Host or TLS SNI under deny-all, not just TCP
 connectivity. Exact grants reject unrelated names; `*.example.com` allows a
-subdomain but rejects the apex and unrelated names.
+subdomain but rejects the apex and unrelated names. Those probes still dial
+the guest-resolved address. `cases/network/test_l7_proxy_dns.py` then pins a
+TEST-NET IPv4 (default `192.0.2.1`) and sends the authorized Host or SNI, so
+success proves CubeEgress resolved the name instead of using the dialed
+destination. A second case authorizes an unresolvable name
+(`SDK_E2E_PROXY_DNS_MISSING_HOST`, default `cube-e2e-nx.invalid`) against the
+real IPv4 of `SDK_E2E_DNS_ALLOW_DOMAIN`: HTTP must return 502 and HTTPS
+passthrough must close. Pinning an unreachable address is not enough,
+because original-destination fallback would also fail. Both cases assume
+the default node switch `common.cube_egress_dns_enabled: true` and skip if
+the runner cannot resolve the allowed domain, or if the missing name
+resolves. The node denylist must not cover the pinned address while
+enforcement is on.
 
 `cases/network/test_port_scoped_allow.py` (`network_port_scoped`, both SDKs)
 checks host, port and protocol isolation for node-local TCP, UDP and ICMP under
@@ -274,8 +286,9 @@ HTTP configurations; the idle domain-revocation test always uses HTTPS on 443.
 (`cube-dev`, `ip`; override the default-route address with `SDK_E2E_NODE_IP`).
 Its policy-update cases use ephemeral ports and guest Python 3 (`mktemp` for
 the idle connection's readiness signal). TLS cases use `openssl req -addext`
-on the runner to generate a certificate trusted only by the probe. They need
-neither public DNS nor an external origin. Node policy must leave the
+on the runner to generate a certificate trusted only by the probe. The guest
+dials the node IP. Domain-grant cases use `origin.<node-ip>.sslip.io`, which
+CubeEgress must resolve back to that origin. Node policy must leave the
 destination to sandbox policy.
 
 - Direct TCP/UDP and ICMP probes check node access; an HTTP rule on the
@@ -311,10 +324,12 @@ encoding error, DNS failure or timeout. Use a reachable, ungranted
 upstream handshake failures for denial.
 
 `cases/network/test_l7_custom_port.py` checks the HTTP default port (80) and
-rejects a port without a scheme or a subnet Host. It sends both an IP literal and
-`echo.example.test` as Host to one local HTTP server and checks the echoed Host
-and injected marker. For HTTPS it checks the MITM issuer separately, retries
-transient failures in fresh curl processes and reports each attempt on failure.
+rejects a port without a scheme or a subnet Host. It dials one local HTTP
+server by IP and sends both an IP literal and `echo.<origin-ip>.sslip.io` as
+Host, then checks the echoed Host and injected marker. CubeEgress resolves
+the domain Host to the same origin. For HTTPS it checks the MITM issuer
+separately, retries transient failures in fresh curl processes and reports
+each attempt on failure.
 
 `cases/framework/test_l7_egress_retry.py` is a local `framework` test, not
 live E2E. Loopback and mocks check retry budgets (retry transport errors and

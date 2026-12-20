@@ -83,6 +83,13 @@ def test_patch_preserves_policy_forms_and_operator_list(policy) -> None:
     assert local_config._expected_deny(common[key]) == set()
 
 
+def test_patch_boolean_dns_switch() -> None:
+    updated = patch_common_yaml(_SAMPLE_CONF, "cube_egress_dns_enabled", False)
+    assert yaml.safe_load(updated)["common"]["cube_egress_dns_enabled"] is False
+    updated = patch_common_yaml(updated, "cube_egress_dns_enabled", True)
+    assert yaml.safe_load(updated)["common"]["cube_egress_dns_enabled"] is True
+
+
 def test_patch_raises_without_common_section() -> None:
     with pytest.raises(ValueError, match="common:"):
         patch_common_yaml("host:\n  id: 1\n", "global_egress_policy", None)
