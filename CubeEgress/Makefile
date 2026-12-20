@@ -34,6 +34,7 @@ test-lua:
 		$$LUA_BIN tests/port_scheme_test.lua && \
 		$$LUA_BIN tests/port_scheme_extra_test.lua && \
 		$$LUA_BIN tests/routing_test.lua && \
+		$$LUA_BIN tests/upstream_resolver_test.lua && \
 		$$LUA_BIN tests/bootstrap_test.lua && \
 		$$LUA_BIN tests/passthrough_test.lua && \
 		$$LUA_BIN tests/metrics_test.lua

@@ -170,12 +170,26 @@ eq(routing.decide(p, "https", nil, dst, 9443), "ip") -- default allow covers onl
 p.rules[1].action.allow = false
 eq(routing.decide(p, "https", nil, dst, 9443), "deny") -- portless deny covers 9443 too
 
--- Names select policy; the original socket or PROXY tuple selects the peer.
+-- Only authorized domain routes may use independent DNS, before injection.
 local old_ngx, old_get = ngx, policy.get
 local cleared, injected, sandbox
+local resolved, dns_error, changed = "192.0.2.25"
+local lookups = 0
+local snapshot = {}
+require("upstream_resolver").resolve = function(host)
+    eq(routing.canonical(host), name)
+    eq(injected, nil)
+    lookups = lookups + 1
+    if dns_error then return nil, "dns_query_failed" end
+    return resolved
+end
 policy.get = function(src)
     sandbox = src
-    return p
+    return p, nil, snapshot
+end
+policy.is_current = function(src, raw)
+    eq(src, sandbox)
+    return raw == snapshot and not changed
 end
 local vars = {
     scheme = "http", http_host = name .. ":8081", request_method = "GET", uri = "/",
@@ -199,12 +213,14 @@ _G.ngx = {
 local function request(status, rule_id)
     assert(policy.validate_policy(p))
     cleared, injected, sandbox = nil, nil, nil
+    vars.cube_upstream_ip, lookups = nil, 0
     ngx.ctx = {}
     eq(access.decide(), status)
     local decision = ngx.ctx.cube_decision
     eq(decision.rule_id, rule_id)
     eq(decision.allow, status == nil)
     if status then
+        eq(vars.cube_upstream_ip, nil)
         eq(cleared, nil)
         eq(injected, nil)
     end
@@ -216,7 +232,10 @@ broad.action.inject = {{header = "X-Test", secret = "value"}}
 local exact = rule("exact", {host = name, port = 8081, scheme = "http"}, false)
 p.rules, p.allow_out_ips = {broad}, {grant}
 p.allow_out_domains = {domain(name, 8081, "http")}
+p.deny_out_ips = {"0.0.0.0/0"}
 eq(request(nil).dst_ip, dst)
+eq(vars.cube_upstream_ip, resolved)
+p.deny_out_ips = nil
 eq(sandbox, vars.remote_addr)
 eq(injected, nil)
 eq(vars.http_host, name .. ":8081")
@@ -228,6 +247,12 @@ eq(injected, nil)
 p.allow_out_domains = {}
 eq(request(nil, "broad").dst_ip, dst)
 eq(injected, "value")
+eq(vars.cube_upstream_ip, resolved)
+dns_error = true
+eq(request(502, "broad").reason, "dns_query_failed")
+dns_error, changed = false, true
+eq(request(403, "broad").reason, "policy_changed_during_dns")
+changed = false
 vars.http_host = ""
 eq(request(403).reason, "missing_host")
 vars.http_host = name .. ":8081"
@@ -236,6 +261,8 @@ eq(request(403).reason, "invalid_scheme")
 vars.scheme = "http"
 p.rules = {needs_sni}
 eq(request(nil).dst_ip, dst)
+eq(vars.cube_upstream_ip, dst)
+eq(lookups, 0)
 p.allow_out_domains = {domain(name, 8081, "http")}
 p.rules = {broad}
 
@@ -251,6 +278,7 @@ p.rules = {exact}
 exact.action.allow = true
 exact.match.method = {"POST"}
 request(403) -- neither the domain nor IP grant may rescue a method miss
+eq(lookups, 0)
 local saved_domains, saved_ips = p.allow_out_domains, p.allow_out_ips
 p.allow_out_domains, p.allow_out_ips, p.deny_out_ips = {}, {}, {"10.0.0.0/8"}
 request(403) -- default internet access cannot rescue a method miss either
@@ -272,6 +300,8 @@ vars.http_host = dst
 eq(request(nil, "all").dst_ip, dst)
 p.rules = {rule("http-ip", {host = dst .. "/32:8081", port = 8081, scheme = "http"}, true)}
 eq(request(nil, "http-ip").dst_ip, dst)
+eq(vars.cube_upstream_ip, dst)
+eq(lookups, 0)
 p.rules = {}
 eq(request(nil).dst_ip, dst)
 vars.http_host = name .. ":80"
@@ -281,6 +311,7 @@ vars.scheme, vars.http_host, vars.ssl_server_name = "https", name .. ":8443", na
 vars.server_addr, vars.remote_addr = "127.0.0.1", "127.0.0.1"
 p.rules = {rule("mitm", {host = name, scheme = "https", port = 8443}, true)}
 local decision = request(nil, "mitm")
+eq(vars.cube_upstream_ip, resolved)
 eq(sandbox, vars.proxy_protocol_addr)
 eq(decision.dst_ip, vars.proxy_protocol_server_addr)
 eq(decision.dst_port, 8443)

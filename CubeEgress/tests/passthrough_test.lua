@@ -21,6 +21,7 @@ end
 
 local reads, checks, denied, slots, posted = {}, {}, {}, {}, {}
 ngx = {
+    config = {subsystem = "stream"},
     var = {}, shared = {stream_meta_store = dict}, log = function() end,
     now = function() return now end, sleep = coroutine.yield,
     worker = {id = function() return id end, count = function() return 2 end},
@@ -156,14 +157,17 @@ ngx.req = {socket = function() return {
     send = function(_, s) reply = reply or s end,
 } end}
 local stream = require "stream_phase"
-local function request(op)
-    cmd, reply = {op = op, sandbox_ip = b}, nil
+local function request(op, body)
+    cmd, reply = {op = op, sandbox_ip = b, body = body}, nil
     stream.handle_sync()
     return reply
 end
 assert(request("ready"):find("bootstrap not ready"))
 meta.bootstrap_status = "ready"
-assert(request("ready") == '{"ok":true}\n')
+assert(request("ready").dns_enabled == true)
+assert(request("dns", false).ok and request("ready").dns_enabled == false)
+assert(not request("dns", "true").ok and request("ready").dns_enabled == false)
+assert(request("dns", true).ok and request("ready").dns_enabled == true)
 checks = {}
 local put = coroutine.wrap(request)
 assert(put("put") == 0.005)

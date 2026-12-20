@@ -9,13 +9,13 @@
 local cjson             = require "cjson.safe"
 local policy            = require "policy"
 local routing           = require "routing"
+local resolver          = require "upstream_resolver"
 local passthrough       = require "passthrough"
 local sync              = require "policy_sync"
 
 local _M = {}
 
--- Both passthrough routes connect to the original destination. Recheck
--- that same address on policy changes, including for idle connections.
+-- Selection always uses the original tuple, not the resolved upstream.
 local function route(f, p)
     if not p or p.policy_id ~= f.owner then return "deny" end
     return routing.decide(p, "https", f.sni, f.dst, f.port)
@@ -27,7 +27,9 @@ end
 
 function _M.init_worker()
     passthrough.start(function(f, p)
-        return is_passthrough(route(f, p))
+        -- A domain socket cannot inherit a fallback grant for another IP,
+        -- and an IP socket was never authorized against the domain's DNS.
+        return route(f, p) == f.route
     end)
 end
 
@@ -51,7 +53,7 @@ function _M.decide()
         return ngx.exit(ngx.ERROR)
     end
 
-    local p, perr = policy.get(sandbox_ip)
+    local p, perr, snapshot = policy.get(sandbox_ip)
     if perr or not p then
         ngx.log(ngx.NOTICE, "[stream] DENY sandbox=", tostring(sandbox_ip),
                             " sni=", tostring(sni),
@@ -85,7 +87,20 @@ function _M.decide()
         return ngx.exit(ngx.ERROR)
     end
 
-    -- No yielding between the policy read and registration for revocation.
+    f.upstream = dst_ip
+    if f.route == "domain" then
+        local reason
+        f.upstream, reason = resolver.resolve(f.sni, dst_ip)
+        if not f.upstream then
+            ngx.log(ngx.NOTICE, "[stream] denied sandbox=", sandbox_ip, " reason=", reason)
+            return ngx.exit(ngx.ERROR)
+        end
+        if meta:get("bootstrap_status") ~= bootstrap_status or not policy.is_current(sandbox_ip, snapshot) then
+            return ngx.exit(ngx.ERROR)
+        end
+    end
+    -- No yielding between the final policy check and registration.
+    ngx.var.cube_stream_upstream_ip = f.upstream
     passthrough.track(f)
     ngx.var.cube_proxy_protocol = "off"
 end
@@ -121,7 +136,12 @@ function _M.handle_sync()
         return
     end
     if cmd.op == "ready" then
-        sock:send('{"ok":true}\n')
+        sock:send(cjson.encode({ok = true, dns_enabled = resolver.enabled()}) .. "\n")
+        return
+    end
+    if cmd.op == "dns" then
+        local ok, why = resolver.set_enabled(cmd.body)
+        sock:send(cjson.encode({ok = ok == true, error = why}) .. "\n")
         return
     end
     if cmd.op == "get" then

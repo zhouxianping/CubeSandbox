@@ -160,6 +160,20 @@ for _, subsystem in ipairs({"http", "stream"}) do
     end
     apply(dump, true)
     assert(route(bad) == "ip")
+    local resolver = require("upstream_resolver")
+    assert(resolver.enabled())
+    dump.dns_enabled = false
+    apply(dump, true)
+    assert(not resolver.enabled())
+    dump.dns_enabled = "false"
+    apply(dump, false)
+    assert(not resolver.enabled())
+    dump.dns_enabled = nil
+    apply(dump, true)
+    assert(resolver.enabled())
+    meta.fail = "dns_enabled"
+    apply(dump, false)
+    meta.fail = nil
     apply({}, false)
     store:set(bad, "corrupt")
     dump.policies[bad] = nil

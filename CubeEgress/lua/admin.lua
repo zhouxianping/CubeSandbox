@@ -13,6 +13,7 @@
 --   DELETE /policies/{sandbox_ip}
 --   GET    /health                    — liveness + counts + bootstrap status
 --   GET    /ready                     — HTTP and stream policy readiness
+--   PUT    /dns                       — node-local upstream DNS mode
 --   GET    /dump                      — full state (REDACTED policies)
 --
 -- Redaction:
@@ -26,6 +27,7 @@
 local cjson             = require "cjson.safe"
 local policy            = require "policy"
 local sync              = require "policy_sync"
+local resolver          = require "upstream_resolver"
 
 local _M = {}
 
@@ -161,10 +163,27 @@ end
 
 local function h_ready()
     if not ready() then return err_response(503, "HTTP bootstrap not ready") end
-    if not sync_to_stream("ready") then
+    local stream = sync_to_stream("ready")
+    if not stream then
         return err_response(503, "stream not ready")
     end
-    return send_json(200, { status = "ready" })
+    return send_json(200, {
+        status = "ready", dns_enabled = resolver.enabled(), stream_dns_enabled = stream.dns_enabled,
+    })
+end
+
+local function h_put_dns()
+    local body, err = read_json_body()
+    if type(body) ~= "table" or type(body.enabled) ~= "boolean" then
+        return err_response(400, err or "enabled must be a boolean")
+    end
+    if not ready() then return err_response(503, "HTTP bootstrap not ready") end
+    local ok, why = resolver.set_enabled(body.enabled)
+    if not ok then return err_response(503, why) end
+    -- Always sync on retry, even if HTTP already holds the desired value.
+    local stream, serr = sync_to_stream("dns", nil, body.enabled)
+    if not stream then return err_response(503, serr) end
+    return send_json(200, {ok = true})
 end
 
 local function h_get_policy(sandbox_ip)
@@ -261,6 +280,7 @@ end
 local routes = {
     {"GET",    "^/admin/v1/health$",                     h_health,            false},
     {"GET",    "^/admin/v1/ready$",                      h_ready,             false},
+    {"PUT",    "^/admin/v1/dns$",                        h_put_dns,           false},
     {"GET",    "^/admin/v1/dump$",                       h_dump,              false},
     {"GET",    "^/admin/v1/policies$",                   h_get_policies,      false},
     {"GET",    "^/admin/v1/policies/([%d%.]+)$",         h_get_policy,        true},

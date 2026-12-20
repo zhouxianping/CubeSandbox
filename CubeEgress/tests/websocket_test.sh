@@ -25,11 +25,12 @@ cp /etc/cube/ca/cube-root-ca.key /etc/cube/ca/placeholder.key
 bash tests/admin_ready.sh
 
 # Keep the real proxy locations and policy checks; use loopback upstreams
-# so the test does not require transparent routing or host networking.
+# and preseed both DNS caches. test-tproxy exercises real UDP lookups.
 sed -e 's/192.168.0.1/127.0.0.1/g' -e 's/ transparent reuseport//g' \
-    -e 's@http://\$server_addr:\$server_port@http://$server_addr:18080@' \
-    -e 's@https://\$proxy_protocol_server_addr:\$proxy_protocol_server_port@https://$proxy_protocol_server_addr:19443@' \
-    -e 's@off \$server_addr:\$server_port;@off 127.0.0.2:$server_port;@' \
+    -e 's@http://\$cube_upstream_ip:\$server_port@http://$cube_upstream_ip:18080@' \
+    -e 's@https://\$cube_upstream_ip:\$proxy_protocol_server_port@https://$cube_upstream_ip:19443@' \
+    -e '/audit.init_worker()/a\        assert(ngx.shared.dns_cache:set("localhost", "127.0.0.1"))' \
+    -e '/require("stream_phase").init_worker()/a\        for _, name in ipairs({"keep.test", "drop.test"}) do assert(ngx.shared.stream_dns_cache:set(name, "127.0.0.2")) end' \
     -e 's@/etc/ssl/certs/ca-certificates.crt@/etc/cube/ca/cube-root-ca.crt@' \
     -e '/^[[:space:]]*http[[:space:]]*{/a\    include /tmp/websocket-upstream.conf;' \
     nginx.conf > /tmp/websocket-nginx.conf

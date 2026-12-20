@@ -291,7 +291,8 @@ function _M.list_ips()
     return ips
 end
 
--- get(sandbox_ip) -> (policy_table | nil, err)
+-- The optional third result is an opaque snapshot for checking whether
+-- a policy changed across a yielding DNS lookup (including legacy PUTs).
 function _M.get(sandbox_ip)
     if not is_valid_sandbox_ip(sandbox_ip) then
         return nil, "invalid sandbox_ip"
@@ -302,7 +303,11 @@ function _M.get(sandbox_ip)
     if type(p) ~= "table" then
         return nil, "policy decode failed (corrupt entry)"
     end
-    return p, nil
+    return p, nil, raw
+end
+
+function _M.is_current(sandbox_ip, snapshot)
+    return snapshot ~= nil and shared():get(sandbox_ip) == snapshot
 end
 
 -- put(sandbox_ip, policy_table) -> (true | nil, err)

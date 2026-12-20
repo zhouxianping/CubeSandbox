@@ -4,7 +4,7 @@
 
 假设沙箱只允许访问 `docs.example.com`。它和 `api.example.com` 共用一个 IP，应用还可能直接使用缓存里的地址。**怎样让第一个站点可用，又不因为两个站点共用 IP 就给第二个站点授权？**
 
-v0.9.0（`2e20c5e3`）通过观察 DNS 应答，把域名转换成 IP 策略。当前实现把这两件事分开：沙箱仍然决定连接哪个地址，平台根据策略决定是否把连接交给代理检查。下文将这种转交称为**引流**。引流不等于放行，也不等于解密。
+v0.9.0（`2e20c5e3`）通过观察 DNS 应答，把域名转换成 IP 策略。当前实现由平台根据静态策略决定是否把连接交给代理检查；域名请求获准后，代理默认自主解析上游地址。下文将这种转交称为**引流**。引流不等于放行，也不等于解密。下文示例使用默认开启的节点 DNS 开关，关闭方式见第 8.2 节。
 
 ### 1.1 旧方案的问题
 
@@ -22,7 +22,7 @@ v0.9.0（`2e20c5e3`）通过观察 DNS 应答，把域名转换成 IP 策略。�
 
 以开头的例子为例，假设默认拒绝，只有 `allowOut=["docs.example.com"]`，没有其他授权：
 
-- **地址来自缓存或发生变化**：HTTP 80 和 HTTPS 443 都会进入代理，不需要先观察 DNS。CubeEgress 沿用 v0.9.0 的转发方式，连接沙箱选择的原目的 IPv4 和端口。变化的是 CubeVS 如何决定引流。
+- **地址来自缓存或发生变化**：HTTP 80 和 HTTPS 443 都会进入代理，不需要先观察沙箱 DNS。CubeEgress 使用自主解析的 IPv4 地址和原目的端口回源。
 - **两个站点共用 IP**：请求声明 `docs.example.com` 时可以放行；声明 `api.example.com` 时不会继承前者的授权。访问同一地址的 TCP 22 也不会因域名授权而放行。
 - **只需要放行 HTTPS 域名**：代理读取 SNI 后原样转发，客户端看到上游证书。只有由 `rules` 管辖的 HTTPS 才进入代理解密（MITM），以检查方法、路径或注入请求头。
 
@@ -30,7 +30,7 @@ v0.9.0（`2e20c5e3`）通过观察 DNS 应答，把域名转换成 IP 策略。�
 
 ### 1.3 新方案不能解决什么
 
-- **不能证明域名与目的 IP 的归属关系。** 明文 Host 和透传 SNI 都是客户端声明。CubeEgress 不解析域名，也不比较 DNS 结果。HTTPS 透传时代理看不到加密后的 Host、方法或路径；只有 MITM 路径由代理核对 Host 与 SNI，并按 SNI 验证上游证书。
+- **DNS 解析不能替代身份验证。** 明文 Host 和透传 SNI 都是客户端声明。HTTPS 透传时代理看不到加密后的 Host、方法或路径；只有 MITM 路径由代理核对 Host 与 SNI，并按 SNI 验证上游证书。
 - **不能替代节点级地址隔离。** 沙箱 `denyOut` 用于直出和代理回退到 IP 策略时的兜底，不会覆盖已生效的域名或规则放行。需要对所有沙箱禁止的目的网段，应由部署方配置节点全局拒绝或独立网络隔离。节点全局拒绝默认关闭，只由 CubeVS 执行。
 - **引流端口不提供通用 TCP 透传。** 自定义 TCP 协议必须使用对目标地址未引流的端口，原因见第 6.2 节。
 - **不提供通用域名网络授权。** 域名只支持 HTTP 和 HTTPS，不支持独立的 `tls`、任意 TCP、UDP、ICMP 或 IPv6 引流。沙箱仍需自己解决名称解析和目的地址可达性。
@@ -202,7 +202,7 @@ flowchart TB
     TAP -->|普通 IP 路径| NAT["SNAT 或节点本地转发"]
     TAP -->|L7 标记| TP["cube-dev / TPROXY"]
     TP --> Proxy["CubeEgress<br/>HTTP + stream"]
-    Proxy -->|连接原目的 IPv4 和端口| Origin["上游"]
+    Proxy -->|选择上游 IPv4，保留原端口| Origin["上游"]
     NAT --> Origin
   end
   Node -.->|静态表与会话代际| TAP
@@ -289,7 +289,7 @@ flowchart LR
 | 同域名 GET `/admin`，原目的 IP 为 `192.0.2.8` | 443 哨兵 | 两条规则均未完整命中，拒绝；不能退回 `/24` |
 | HTTPS `other.example.org:443`，原目的 IP 为 `198.51.100.9` | 443 哨兵优先于精确 TCP 授权 | 两组域名策略均不适用，按独立 IP 授权透传至原目的地址 |
 | 无有效 SNI，目的 `198.51.100.9:443` | 443 哨兵 | `reject-write` 和 `api-read` 都覆盖 HTTPS 443，无法排除它们，拒绝；若两条都移除，仍有独立 IP 授权，可以透传 |
-| HTTPS `api.example.net:9443` | 9443 哨兵 | SNI 命中，透传至原目的 IPv4 的 9443 端口，不解密 |
+| HTTPS `api.example.net:9443` | 9443 哨兵 | SNI 命中，透传至代理解析所得 IPv4 的 9443 端口，不解密 |
 | HTTP `203.0.113.7:8081/status`，Host 为该 IP | 真实地址定向行 | HTTP 规则完整匹配，连接原 IP；其他 IP 的 8081 不因此被引流 |
 | UDP `198.51.100.9:443` | 真实 UDP 授权 | 走普通转发，不进入 HTTPS 代理 |
 | TCP `192.0.2.8:22` / `203.0.113.8:22` | 前者命中 `/24`，后者命中 deny-all | 前者直出，后者拒绝 |
@@ -398,7 +398,7 @@ flowchart TD
   R --> C{"R 有效且不低于 D？"}
   C -->|是| RULE["rules 管辖<br/>按原顺序完整匹配"]
   C -->|否| D{"D 有效？"}
-  D -->|是| DOM["domain：名称授权，连接原目的地址"]
+  D -->|是| DOM["domain：名称授权，代理自主解析"]
   D -->|否| IP{"命中 allow_out_ips？"}
   IP -->|是| REAL
   IP -->|否| BLOCK{"缺少 deny_out_ips<br/>或原目的 IP 命中拒绝网段？"}
@@ -441,12 +441,13 @@ flowchart TD
   Q -->|其他或 MITM 已失去 rules 管辖| X
   O -->|是| U
   O -->|否| X
-  P --> W["连接原目的地址并原样转发字节"]
+  P --> W["域名自主解析，IP 回退保留原地址<br/>原样转发字节"]
 ```
 
 **图 6：外部 HTTPS 入口只负责预读和分流，内部 18443 才是 TLS 终止点。** 内部交接使用 PROXY 协议携带沙箱源地址及原目标地址、端口。没有这些信息时，内部 HTTP 层会看到回环连接，无法按沙箱查策略，也无法正确审计自定义端口。
 
-- **明文 HTTP**：必须有有效 Host。Host 带端口时须与原目的端口一致，不会改变上游地址。命中允许规则时，若 Host 是 IP 字面量，还须等于原目的 IP，否则返回 403（`ip_host_dst_mismatch`）。
+- **自主 DNS**：域名放行或规则允许的域名请求由 `upstream_resolver.lua` 查询 A 记录，保留原端口。解析结果不再经过节点黑名单、`allow_out_ips` 或 `deny_out_ips`。解析失败时 HTTP/MITM 返回 502，透传关闭连接。IP 回退不解析域名。
+- **明文 HTTP**：必须有有效 Host。Host 带端口时须与原目的端口一致。命中允许规则时，若 Host 是 IP 字面量，还须等于原目的 IP，否则返回 403（`ip_host_dst_mismatch`）。
 - **HTTPS 透传**：按 SNI 或独立 IP 策略放行后，客户端直接与上游协商证书，代理不解密请求。
 - **HTTPS MITM**：客户端需信任 Cube CA。代理要求有效 SNI 且 `Host == SNI`，并按原始 SNI 校验上游证书。每个请求都重新选择策略，已解密的 keepalive 连接不能降级为透传。
 - **HTTPS 缺少有效 SNI**：任何允许或拒绝规则只要覆盖当前 HTTPS 端口，就不能排除该规则，连接被关闭。范围包括第 2.2 节的无端口拒绝规则。只有没有规则覆盖、且原目的 IP 与端口另有显式授权时才可透传；默认允许不够。
@@ -507,7 +508,7 @@ sequenceDiagram
 
 定时器每 10 ms 检查变更，每批最多 512 条连接；变更环保留 256 个提示，提示缺失、被覆盖或启动恢复完成时全量复核。确认等待上限为 1 秒，不是端到端生效时限。
 
-复核使用登记时的原目的 IPv4 地址、端口和 SNI。策略归属变化、新路径要求解密或不再符合透传条件时，关闭连接。例如，有效 SNI 不受规则或域名授权管辖时，新增的沙箱拒绝网段可以撤销原先默认允许的空闲透传；若仍有匹配的显式 IP 授权，则优先放行。新连接从读取策略到登记透传状态之间不会让出执行权。
+复核使用登记时的原目的 IPv4 地址、端口和 SNI。策略归属变化、域名透传和 IP 回退相互切换、新路径要求解密或不再符合透传条件时，关闭连接。例如，有效 SNI 不受规则或域名授权管辖时，新增的沙箱拒绝网段可以撤销原先默认允许的空闲透传；若仍有匹配的显式 IP 授权，则优先放行。DNS 查询可能让出执行权，代理在登记透传前再次确认策略未变化。
 
 ## 8. 策略编译与校验
 
@@ -522,6 +523,12 @@ sequenceDiagram
 **请求新增的 `allowOut` 域名在合并前就会被 CubeAPI 校验。** 即使模板已关闭互联网访问，请求本身也必须显式满足默认拒绝条件。仅新增 `rules` 不触发此要求。
 
 ### 8.2 节点配置、沙箱配置与版本分工
+
+**代理自主 DNS 开关**：在计算节点 `Cubelet/dynamicconf/conf.yaml` 的 `common` 下设置 `cube_egress_dns_enabled`。新装和旧文件缺项时默认 `true`，升级保留原值。设为 `false` 后，获准的域名请求不查询 DNS 或读取 DNS 缓存，使用原目的地址和端口。切换对后续 HTTP/MITM 请求和新建透传连接生效，不改变已建立隧道、沙箱 DNS 配置、引流范围或沙箱策略版本。
+
+**代理解析器**：开关开启时，CubeEgress 使用自身 `/etc/resolv.conf` 中的 IPv4 解析器。一键部署该文件是宿主机 `resolv.conf`，可用 `CUBE_EGRESS_DNS_RESOLVERS` 覆盖；Helm 默认使用计算 Pod DNS，可用 `cubeEgress.dnsResolvers` 覆盖。覆盖不改变沙箱 DNS。解析器列表按进程缓存，宿主机或 Pod 的 `resolv.conf` 变更、以及覆盖值变更，都要重启代理或重建计算 Pod 后才生效。IPv6 解析器会被忽略；没有可用 IPv4 解析器或覆盖值非法时，获准域名请求失败，不回退到沙箱原目的 IP。
+
+启动时 HTTP 和 stream 从 `GET /v1/policies/dump` 的 `dns_enabled` 加载。Cubelet 启动、配置热加载及每 10 秒核对一次 `GET /admin/v1/ready` 的 `dns_enabled` 与 `stream_dns_enabled`，任一不一致时通过 `PUT /admin/v1/dns` 同步两侧。双侧写入不是原子操作，失败后下一轮重新核对。此开关不控制下述沙箱解析器授权。
 
 - **DNS**：创建时记录有效 IPv4 解析器 `dnsAllowOutCIDRs`。创建和替换时，只有域名授权或规则中的域名、通配 Host/SNI（含 `*`）才触发解析器 TCP/UDP 53 放行。纯 IP 或没有 Host/SNI 的规则不触发。显式替换会重新计算隐式授权，不删除独立 IP 授权。旧记录缺少解析器时，更新回退到节点默认值，不能还原旧的自定义解析器。
 - **运维放行**：创建、显式替换或迁移无版本记录时合入节点启动时读取的 `common.operator_allow_out`。与定向 IP 引流同键的运维 TCP 项会跳过，用户配置同键则报冲突。重启、对账和失败补偿沿用上次安装的 `operatorAllowOut` 快照；存量沙箱须显式替换或重建才能采用新列表。Clone 不继承父沙箱的运维快照。
@@ -732,9 +739,9 @@ sequenceDiagram
 
 ### 11.2 升级检查顺序
 
-1. **升级前**：按第 2 节盘点模板、调用方和存量策略，备份完整配置与节点成功记录。对使用自定义或分视图 DNS 的沙箱，核对沙箱实际选用的地址和节点拒绝范围。
-2. **隔离节点验证**：配套部署 Cubelet、CubeVS 和 CubeEgress，核对路由、监听和代理 CA。对共用端口的流量分别验证域名透传、规则解密、证书固定、无 SNI 和自定义协议。
-3. **按节点灰度**：确认双侧就绪，再对照第 12.2 节检查节点记录、代理策略和内核表。关注移除旧授权和隔离策略的日志；对被隔离的沙箱提交修正后的完整策略。
+1. **升级前**：按第 2 节盘点模板、调用方和存量策略，备份完整配置与节点成功记录。对使用自定义或分视图 DNS 的沙箱，核对沙箱实际选用的地址和节点拒绝范围。同时记录各节点 `cube_egress_dns_enabled`，以及 CubeEgress 实际使用的 IPv4 解析器：一键部署看宿主机 `/etc/resolv.conf` 与 `CUBE_EGRESS_DNS_RESOLVERS`，Helm 看计算 Pod `/etc/resolv.conf` 与 `cubeEgress.dnsResolvers`。在计算节点上确认这些解析器能解析沙箱将访问的业务域名，包括仅沙箱可见或原先依赖 `/etc/hosts` 的名称。
+2. **隔离节点验证**：配套部署 Cubelet、CubeVS 和 CubeEgress，核对路由、监听和代理 CA。对共用端口的流量分别验证域名透传、规则解密、证书固定、无 SNI 和自定义协议。从沙箱请求获准域名，确认 CubeEgress 完成解析并回源；仅在沙箱内解析成功不够。核对本机 `GET /admin/v1/ready` 的 `dns_enabled` 与 `stream_dns_enabled`。
+3. **按节点灰度**：确认双侧就绪，再对照第 12.2 节检查节点记录、代理策略和内核表。关注移除旧授权和隔离策略的日志；对被隔离的沙箱提交修正后的完整策略。升级后确认一键环境仍保留原 `CUBE_EGRESS_DNS_RESOLVERS`，Helm values 仍保留原 `cubeEgress.dnsResolvers`。
 4. **核对存量行为**：已版本化的沙箱保留安装时的运维快照。运维列表发生变化时，按需显式更新或重建，并检查新建沙箱和 Clone。已关闭的连接不会因授权恢复而自动复活，客户端需要重连。
 
 **不支持回滚到旧 DNS 学习实现。** V1 快照可读不代表旧版能恢复域名引流语义或重建已清除的 DNS 学习状态。第 10 节的补偿只恢复沙箱策略，不回退软件版本。
@@ -758,7 +765,7 @@ sequenceDiagram
 make -C CubeEgress build IMAGE_TAG=local-l7
 ```
 
-部署时核对 `CUBE_SANDBOX_NETWORK_CIDR`、两种 mark 与 mask、`CUBE_EGRESS_BOOTSTRAP_URL`、`CUBE_EGRESS_ADMIN_PORT`、可选的 `CUBE_EGRESS_STREAM_SYNC_PORT`。一键安装与 Helm 必须给网络初始化和代理提供一致的网段；管理接口探活使用 `/admin/v1/health`，业务就绪使用 `/admin/v1/ready`。是否可接收流量不能只靠进程存活或端口存在判断。
+部署时核对 `CUBE_SANDBOX_NETWORK_CIDR`、两种 mark 与 mask、`CUBE_EGRESS_BOOTSTRAP_URL`、`CUBE_EGRESS_ADMIN_PORT`、可选的 `CUBE_EGRESS_STREAM_SYNC_PORT`，以及 CubeEgress 使用的 IPv4 解析器。一键安装与 Helm 必须给网络初始化和代理提供一致的网段；管理接口探活使用 `/admin/v1/health`，业务就绪使用 `/admin/v1/ready`。是否可接收流量不能只靠进程存活或端口存在判断。
 
 ### 12.2 发生不一致时，按三份证据定位
 

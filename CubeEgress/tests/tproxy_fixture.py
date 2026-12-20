@@ -15,6 +15,24 @@ CA = "/etc/cube/ca/"
 HTTP_PORTS = range(18080, 18087)
 
 
+class OriginDNS(asyncio.DatagramProtocol):
+    """Resolve the three test names independently of the guest destination."""
+
+    def connection_made(self, transport):
+        self.transport = transport
+
+    def datagram_received(self, query, peer):
+        question = query[12:]
+        if question not in {
+            b"".join(bytes([len(label)]) + label.encode() for label in name.split("."))
+            + b"\0\0\1\0\1" for name in (KEEP, DROP, "inspect.example.test")
+        }:
+            return
+        header = query[:2] + struct.pack("!5H", 0x8180, 1, 1, 0, 0)
+        answer = struct.pack("!HHHIH", 0xC00C, 1, 1, 60, 4) + socket.inet_aton(DEST)
+        self.transport.sendto(header + question + answer, peer)
+
+
 async def respond(reader, writer):
     try:
         request = await reader.readuntil(b"\r\n\r\n")
@@ -31,6 +49,7 @@ async def respond(reader, writer):
 
 
 async def origin():
+    await asyncio.get_running_loop().create_datagram_endpoint(OriginDNS, local_addr=(DEST, 53))
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(CA + "placeholder.crt", CA + "placeholder.key")
     servers = []
@@ -41,7 +60,7 @@ async def origin():
     await asyncio.gather(*(server.serve_forever() for server in servers))
 
 
-async def request(pair, host, *, inspected=False, path="/ok", status=200):
+async def request(pair, host, *, inspected=False, path="/ok", status=200, upstream=None):
     reader, writer = pair
     # Compare the guest's TCP destination with the origin's accepted socket.
     target, port = writer.get_extra_info("peername")
@@ -51,7 +70,7 @@ async def request(pair, host, *, inspected=False, path="/ok", status=200):
     assert data.startswith(f"HTTP/1.1 {status} ".encode()), (host, port, data[:150])
     if status == 200:
         body = data.partition(b"\r\n\r\n")[2]
-        assert body == f"{target}:{port}:{int(inspected)}".encode(), (host, target, port, body)
+        assert body == f"{upstream or target}:{port}:{int(inspected)}".encode(), (host, target, port, body)
 
 
 async def guest(mode):
@@ -77,14 +96,13 @@ async def guest(mode):
         print("sandbox deny revoked idle default HTTPS and blocked HTTP; explicit TCP grant retained")
         return
 
-    # The same Host/SNI must reach either address. Only DEST has a direct
-    # CIDR grant; an unsteered connection to L7_ONLY cannot pass these probes.
+    # Independent proxy DNS selects DEST even when the guest chooses L7_ONLY.
     name = "inspect.example.test"
     for target in (DEST, L7_ONLY):
         for port in HTTP_PORTS:
-            await request(await connect(KEEP, port, None, target=target), KEEP)
-        await request(await connect(KEEP, 19993, target=target), KEEP)
-        await request(await connect(name, tls=inspection, target=target), name, inspected=True)
+            await request(await connect(KEEP, port, None, target=target), KEEP, upstream=DEST)
+        await request(await connect(KEEP, 19993, target=target), KEEP, upstream=DEST)
+        await request(await connect(name, tls=inspection, target=target), name, inspected=True, upstream=DEST)
     await request(await connect(DROP, 18086, None, target=L7_ONLY), DROP, status=403)
     await request(await connect(KEEP, 19090, None), KEEP)  # Unsteered TCP uses SNAT.
     # Python suppresses SNI for IP literals. Only independent IP authorization

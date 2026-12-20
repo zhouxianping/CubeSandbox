@@ -6,7 +6,7 @@
 --      without an external admin server; production deployment MUST
 --      set it.)
 --   2. HTTP GET <url> with timeout + 3 retries (exponential backoff).
---   3. Parse JSON body { "policies": {...} } with credentials inline
+--   3. Parse JSON body { "policies": {...}, "dns_enabled": true } with credentials inline
 --      in each rule's action.inject[].secret.
 --   4. Bulk-load policies, isolating invalid rules as deny-only. Mark ready.
 --   5. Keep the data plane closed on failure and retry with bounded backoff.
@@ -123,6 +123,15 @@ end
 function _M._apply(obj)
     if type(obj) ~= "table" or type(obj.policies) ~= "table" then
         ngx.log(ngx.ERR, "[bootstrap] dump must contain policies")
+        return false
+    end
+
+    -- Older Cubelets omit the switch. Never treat explicit false as absent.
+    local enabled = obj.dns_enabled
+    if enabled == nil then enabled = true end
+    local stored, why = require("upstream_resolver").set_enabled(enabled)
+    if not stored then
+        ngx.log(ngx.ERR, "[bootstrap] failed to apply DNS mode: ", why)
         return false
     end
 

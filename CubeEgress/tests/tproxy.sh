@@ -54,5 +54,6 @@ diagnose() {
 trap 'if (( $? )); then diagnose; fi' EXIT
 curl -fs -o /dev/null --retry 5 --retry-all-errors --max-time 3 http://198.51.100.2:18080/
 export CUBE_TEST_TPROXY=1
+export CUBE_EGRESS_DNS_RESOLVERS=198.51.100.2
 /test/runtime.test -test.v -test.run '^TestEgressTPROXY$' -test.timeout 90s | tee /tmp/runtime.log
 grep -q '^--- PASS: TestEgressTPROXY ' /tmp/runtime.log

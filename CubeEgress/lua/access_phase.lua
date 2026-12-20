@@ -299,7 +299,7 @@ local function build_ctx()
     }
 end
 
-local function deny(reason, decision)
+local function deny(reason, decision, status)
     decision.allow  = false
     decision.reason = reason
     -- Stash for log_by_lua / audit.
@@ -322,17 +322,30 @@ local function deny(reason, decision)
             pcall(audit.write_security_event, reason, decision)
         end
     end
-    return ngx.exit(403)
+    return ngx.exit(status or 403)
 end
 
-local function allow(decision)
-    if decision.rule_id then
+local function allow(decision, route, snapshot)
+    local upstream = decision.dst_ip
+    if route ~= "ip" then
         local host = routing.canonical(decision.host)
-        if ipv4.is_literal(host) and host ~= decision.dst_ip then
-            decision.security_event = true
-            return deny("ip_host_dst_mismatch", decision)
+        if ipv4.is_literal(host) then
+            if host ~= decision.dst_ip then
+                decision.security_event = true
+                return deny("ip_host_dst_mismatch", decision)
+            end
+        else
+            local reason
+            upstream, reason = require("upstream_resolver").resolve(decision.host, decision.dst_ip)
+            if not upstream then return deny(reason, decision, 502) end
+            -- A resolver cosocket can yield. Never inject from a superseded rule.
+            local state = ngx.shared.meta_store:get("bootstrap_status")
+            if (state ~= "ready" and state ~= "skipped") or not policy.is_current(decision.sandbox_ip, snapshot) then
+                return deny("policy_changed_during_dns", decision)
+            end
         end
     end
+    ngx.var.cube_upstream_ip = upstream
     decision.allow = true
 
     -- Clear caller-supplied values even if the final check skips injection.
@@ -434,7 +447,7 @@ function _M.decide()
         return deny("no_remote_addr", decision)
     end
 
-    local p, perr = policy.get(ctx.sandbox_ip)
+    local p, perr, snapshot = policy.get(ctx.sandbox_ip)
     if perr then
         ngx.log(ngx.ERR, "[access] policy.get failed for ",
                           tostring(ctx.sandbox_ip), ": ", perr)
@@ -467,7 +480,7 @@ function _M.decide()
 
     local route = routing.decide(p, ctx.scheme, ctx.host, ctx.dst_ip, ctx.dst_port)
     if ctx.scheme == "http" and (route == "domain" or route == "ip") then
-        return allow(decision)
+        return allow(decision, route, snapshot)
     end
     -- A stream-selected MITM connection must never become passthrough,
     -- including after a policy replacement or on a keepalive request.
@@ -482,7 +495,7 @@ function _M.decide()
             decision.audit_level = (r.action and r.action.audit) or "metadata"
             decision.inject      = r.action and r.action.inject
             if r.action and r.action.allow == true then
-                return allow(decision)
+                return allow(decision, route, snapshot)
             else
                 return deny("rule_deny", decision)
             end
