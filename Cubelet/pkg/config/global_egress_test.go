@@ -213,7 +213,7 @@ func TestGlobalEgressPolicyFileHotReloadFailClosed(t *testing.T) {
 
 	dir := t.TempDir()
 	path := filepath.Join(dir, "conf.yaml")
-	initial := "common:\n  global_egress_policy:\n    deny_enabled: true\n    deny_out:\n      - 10.0.0.0/8\n"
+	initial := "common:\n  cube_egress_dns_enabled: false\n  global_egress_policy:\n    deny_enabled: true\n    deny_out:\n      - 10.0.0.0/8\n"
 	if err := os.WriteFile(path, []byte(initial), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -237,6 +237,9 @@ func TestGlobalEgressPolicyFileHotReloadFailClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg.Store(initCfg)
+	if CubeEgressDNSEnabled() {
+		t.Fatal("explicit false must disable proxy DNS")
+	}
 
 	reloaded := make(chan ResolvedGlobalEgressPolicy, 4)
 	AppendConfigWatcher(funcWatcher(func(c *Config) {
@@ -252,6 +255,7 @@ func TestGlobalEgressPolicyFileHotReloadFailClosed(t *testing.T) {
 		"truncate_empty": "",
 		"comment_only":   "# writing...\n",
 		"missing_common": "host:\n  scheduler_label: s1\n",
+		"bad_proxy_dns":  "common:\n  cube_egress_dns_enabled: invalid\n",
 		"typo_key":       "common:\n  global_egress_policy:\n    deny_enable: true\n    deny_out: [192.0.2.0/24]\n",
 	} {
 		if err := os.WriteFile(path, []byte(bad), 0644); err != nil {
@@ -264,7 +268,7 @@ func TestGlobalEgressPolicyFileHotReloadFailClosed(t *testing.T) {
 		case <-time.After(150 * time.Millisecond):
 		}
 		got := GetGlobalEgressPolicy()
-		if !got.DenyEnabled || !slices.Equal(got.Spec.DenyOut, []string{"10.0.0.0/8"}) {
+		if CubeEgressDNSEnabled() || !got.DenyEnabled || !slices.Equal(got.Spec.DenyOut, []string{"10.0.0.0/8"}) {
 			t.Fatalf("%s: active policy was wiped: %+v", name, got)
 		}
 	}
@@ -281,6 +285,23 @@ func TestGlobalEgressPolicyFileHotReloadFailClosed(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for valid hot-reload")
+	}
+	if !CubeEgressDNSEnabled() {
+		t.Fatal("removing the proxy DNS key must restore the enabled default")
+	}
+	for _, enabled := range []bool{false, true} {
+		data := fmt.Sprintf("common:\n  cube_egress_dns_enabled: %t\n", enabled)
+		if err := os.WriteFile(path, []byte(data), 0644); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-reloaded:
+			if CubeEgressDNSEnabled() != enabled {
+				t.Fatalf("expected proxy DNS to reload as %v", enabled)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for proxy DNS hot reload")
+		}
 	}
 }
 

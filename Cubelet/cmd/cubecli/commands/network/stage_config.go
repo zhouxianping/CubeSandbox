@@ -75,7 +75,7 @@ func stageNetworkConfig(c *cli.Context) error {
 		}
 		// Preserve node-local network settings verbatim. Never merge subfields
 		// with package defaults, even when deny_out is omitted or explicitly null.
-		for _, key := range []string{"global_egress_policy", "default_dns_servers", "operator_allow_out"} {
+		for _, key := range []string{"global_egress_policy", "default_dns_servers", "operator_allow_out", "cube_egress_dns_enabled"} {
 			if node, ok := installed.Common[key]; ok {
 				*mappingValue(common, key) = node
 			}
@@ -83,9 +83,8 @@ func stageNetworkConfig(c *cli.Context) error {
 	}
 
 	// Keep the package's sibling fields, ordering and comments. Decode with
-	// Cubelet's Config type and validate common.global_egress_policy,
-	// common.default_dns_servers, and common.operator_allow_out before
-	// replacing the staged file.
+	// Cubelet's Config type and validate node network settings before replacing
+	// the staged file.
 	var buf bytes.Buffer
 	enc := yaml.NewEncoder(&buf)
 	enc.SetIndent(2)

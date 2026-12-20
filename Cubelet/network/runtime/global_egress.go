@@ -24,6 +24,32 @@ func (w globalEgressConfigWatcher) OnEvent(_ *cubeletconfig.Config) {
 	}
 }
 
+// A slow or restarting proxy must not delay the CubeVS denylist watcher.
+// Recheck immediately on Cubelet restart, on reload, and after missed updates.
+func (s *NetworkController) watchEgressDNS(ctx context.Context, interval time.Duration, notifyCh <-chan struct{}) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	var lastErr string
+	for ctx.Err() == nil {
+		enabled := cubeletconfig.CubeEgressDNSEnabled()
+		if err := s.cubeEgressAdapter.ReconcileDNS(ctx, enabled); err != nil {
+			if lastErr != err.Error() {
+				CubeLog.WithContext(ctx).Warnf("CubeEgress DNS sync failed (enabled=%t), will retry: %v", enabled, err)
+				lastErr = err.Error()
+			}
+		} else if lastErr != "" {
+			CubeLog.WithContext(ctx).Infof("CubeEgress DNS sync recovered (enabled=%t)", enabled)
+			lastErr = ""
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-notifyCh:
+		case <-ticker.C:
+		}
+	}
+}
+
 func (s *NetworkController) watchGlobalEgressPolicy(ctx context.Context, interval time.Duration, notifyCh <-chan struct{}) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()

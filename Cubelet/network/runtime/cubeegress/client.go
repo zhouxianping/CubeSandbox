@@ -58,7 +58,8 @@ func IsNotFound(err error) bool {
 // Client speaks the subset of CubeEgress's /admin/v1 we need:
 // PUT /policies/<ip> (full replace), DELETE /policies/<ip>, and
 // GET /policies/<ip> for checking both proxy subsystems and verifying deletes,
-// and GET /ready for the node-wide reconciliation preflight.
+// GET /ready for the node-wide reconciliation preflight, and PUT /dns
+// for the node-local upstream resolution mode.
 //
 // Loopback only: by convention adminURL is http://127.0.0.1:9091, so
 // this connects over a localhost TCP socket. No keepalive pool is
@@ -103,6 +104,32 @@ func (c *Client) Ready(ctx context.Context) error {
 		return ErrNotConfigured
 	}
 	return c.do(ctx, http.MethodGet, "/admin/v1/ready", nil)
+}
+
+// ReconcileDNS repairs either replica without rewriting sandbox policies.
+// A missing field on a legacy proxy is not evidence that DNS is disabled.
+func (c *Client) ReconcileDNS(ctx context.Context, enabled bool) error {
+	if !c.Configured() {
+		return ErrNotConfigured
+	}
+	var current struct {
+		HTTP   *bool `json:"dns_enabled"`
+		Stream *bool `json:"stream_dns_enabled"`
+	}
+	if err := c.request(ctx, http.MethodGet, "/admin/v1/ready", nil, &current); err != nil {
+		return err
+	}
+	if current.HTTP == nil || current.Stream == nil {
+		return errors.New("cubeegress: proxy does not report both DNS modes")
+	}
+	if *current.HTTP == enabled && *current.Stream == enabled {
+		return nil
+	}
+	body, err := json.Marshal(map[string]bool{"enabled": enabled})
+	if err != nil {
+		return err
+	}
+	return c.do(ctx, http.MethodPut, "/admin/v1/dns", body)
 }
 
 // SandboxID distinguishes stable audit identity from a reusable sandbox IP.
@@ -193,7 +220,7 @@ func (c *Client) do(ctx context.Context, method, path string, body []byte) error
 	return c.request(ctx, method, path, body, nil)
 }
 
-func (c *Client) request(ctx context.Context, method, path string, body []byte, status *PolicyStatus) error {
+func (c *Client) request(ctx context.Context, method, path string, body []byte, status any) error {
 	if c.timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, c.timeout)
@@ -218,7 +245,7 @@ func (c *Client) request(ctx context.Context, method, path string, body []byte, 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		if status != nil {
 			if err := json.NewDecoder(resp.Body).Decode(status); err != nil {
-				return fmt.Errorf("cubeegress: decode policy status: %w", err)
+				return fmt.Errorf("cubeegress: decode %s status: %w", path, err)
 			}
 		}
 		// Drain so the HTTP/1.1 connection can be reused.

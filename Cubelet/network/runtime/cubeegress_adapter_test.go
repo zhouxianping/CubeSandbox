@@ -38,6 +38,10 @@ func (f *fakeCubeEgressAdapter) Configured() bool {
 	return f.configured
 }
 
+func (f *fakeCubeEgressAdapter) ReconcileDNS(context.Context, bool) error {
+	return nil
+}
+
 func (f *fakeCubeEgressAdapter) Ready(context.Context) error {
 	f.readyCalls++
 	return f.readyErr

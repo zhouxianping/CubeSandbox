@@ -196,6 +196,11 @@ func NewNetworkController(cfg Config) (NetworkRuntime, error) {
 	notifyCh := make(chan struct{}, 1)
 	cubeletconfig.AppendConfigWatcher(globalEgressConfigWatcher{notifyCh: notifyCh})
 	go controller.watchGlobalEgressPolicy(context.Background(), cubeletconfig.ReloadInterval, notifyCh)
+	if proxy := controller.cubeEgressAdapter; proxy != nil && proxy.Configured() {
+		dnsCh := make(chan struct{}, 1)
+		cubeletconfig.AppendConfigWatcher(globalEgressConfigWatcher{notifyCh: dnsCh})
+		go controller.watchEgressDNS(context.Background(), cubeletconfig.ReloadInterval, dnsCh)
+	}
 	return controller, nil
 }
 

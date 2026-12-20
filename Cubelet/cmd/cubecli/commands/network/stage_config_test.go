@@ -28,6 +28,7 @@ func TestStageNetworkConfig(t *testing.T) {
 	}
 	const inline = `common:
   default_dns_servers: [10.96.0.10]
+  cube_egress_dns_enabled: false
   operator_allow_out: [10.1.0.0/16]
   global_egress_policy: {deny_enabled: true, deny_out: [192.0.2.0/24]}
 host:
@@ -48,6 +49,8 @@ host:
 	}{
 		{"fresh", "", false},
 		{"pre-policy", "common: {default_dns_servers: [10.0.0.53]}", false},
+		{"explicit proxy DNS", "common: {cube_egress_dns_enabled: true}", false},
+		{"invalid proxy DNS", "common: {cube_egress_dns_enabled: invalid}", true},
 		{"installed without common", "host:\n  scheduler_label: old\n", false},
 		{"inline policy", inline, false},
 		{"block policy", block, false},
@@ -136,13 +139,17 @@ host:
 			if err := yaml.Unmarshal(data, &after); err != nil {
 				t.Fatal(err)
 			}
-			for _, key := range []string{"global_egress_policy", "default_dns_servers", "operator_allow_out"} {
+			for _, key := range []string{"global_egress_policy", "default_dns_servers", "operator_allow_out", "cube_egress_dns_enabled"} {
 				if want, exists := before.Common[key]; exists {
 					if actual, ok := after.Common[key]; !ok || !reflect.DeepEqual(actual, want) {
 						t.Fatalf("changed installed %s: got %#v, want %#v", key, actual, want)
 					}
 				} else {
 					switch key {
+					case "cube_egress_dns_enabled":
+						if got.Common.CubeEgressDNSEnabled == nil || !*got.Common.CubeEgressDNSEnabled {
+							t.Fatal("proxy DNS must be enabled for fresh and legacy installs")
+						}
 					case "global_egress_policy":
 						if !reflect.DeepEqual(got.Common.GlobalEgressPolicy, defaults.Common.GlobalEgressPolicy) {
 							t.Fatal("lost packaged policy")
@@ -162,6 +169,7 @@ host:
 			// the staged package, not the installed file.
 			got.Common.GlobalEgressPolicy = defaults.Common.GlobalEgressPolicy
 			got.Common.DefaultDNSServers = defaults.Common.DefaultDNSServers
+			got.Common.CubeEgressDNSEnabled = defaults.Common.CubeEgressDNSEnabled
 			got.Common.OperatorAllowOut = defaults.Common.OperatorAllowOut
 			if !reflect.DeepEqual(got, defaults) || !bytes.Contains(data, []byte("# Node-local global egress")) {
 				t.Fatal("lost packaged siblings or comments")

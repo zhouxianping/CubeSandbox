@@ -27,6 +27,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeNet/cubevs"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/network/runtime/cubeegress"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/network/runtime/systemnet"
+	cubeletconfig "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/config"
 )
 
 // TestEgressTPROXY runs in the disposable network and mount namespaces set
@@ -103,7 +104,12 @@ func TestEgressTPROXY(t *testing.T) {
 	stopProxy()
 	p = cloneCubeNetworkConfig(p)
 	p.AllowOut = append(p.AllowOut, "keep.example.test:18086:http")
+	configPath := t.TempDir() + "/conf.yaml"
+	check(os.WriteFile(configPath, []byte("common:\n  cube_egress_dns_enabled: false\n"), 0644))
+	_, err = cubeletconfig.Init(configPath, false)
+	check(err)
 	testProxyRestart(t, ctx, controller, state, p)
+	testDNSReload(t, ctx, controller, configPath)
 	cubevs.StartSessionReaper()
 	runGuest := func(mode string, revoke func()) {
 		t.Helper()
@@ -141,6 +147,73 @@ func TestEgressTPROXY(t *testing.T) {
 	}
 	update()
 	runGuest("fallback", func() { p.DenyOut = []string{"198.51.100.0/24"} })
+}
+
+// Exercise the real file watcher, both OpenResty subsystems and the origin's
+// accepted socket. Only the node setting changes; the sandbox policy is fixed.
+func testDNSReload(t *testing.T, ctx context.Context, c *NetworkController, path string) {
+	t.Helper()
+	probe := func(wantIP string) {
+		t.Helper()
+		for _, tc := range []struct {
+			scheme, host, ca string
+			port, injected   int
+		}{
+			{"http", "keep.example.test", "", 18080, 0},
+			{"https", "keep.example.test", "placeholder.crt", 19993, 0},
+			{"https", "inspect.example.test", "cube-root-ca.crt", 19443, 1},
+		} {
+			addr := fmt.Sprintf("%s:%d", tc.host, tc.port)
+			args := []string{"netns", "exec", "guest", "curl", "-fsS", "--max-time", "5", "--resolve", addr + ":198.51.100.130"}
+			if tc.ca != "" {
+				args = append(args, "--cacert", "/etc/cube/ca/"+tc.ca)
+			}
+			args = append(args, tc.scheme+"://"+addr+"/ok")
+			got, err := exec.CommandContext(ctx, "ip", args...).CombinedOutput()
+			want := fmt.Sprintf("%s:%d:%d", wantIP, tc.port, tc.injected)
+			if err != nil || string(got) != want {
+				t.Fatalf("%s: got %q, want %q: %v", addr, got, want, err)
+			}
+		}
+	}
+	probe("198.51.100.130") // bootstrap restored false before the first push
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	notify := make(chan struct{}, 1)
+	cubeletconfig.AppendConfigWatcher(globalEgressConfigWatcher{notifyCh: notify})
+	go c.watchEgressDNS(ctx, time.Hour, notify) // rely on file events, not polling
+	for _, enabled := range []bool{true, false, true} {
+		data := fmt.Sprintf("common:\n  cube_egress_dns_enabled: %t\n", enabled)
+		if err := os.WriteFile(path, []byte(data), 0644); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(4 * time.Second)
+		for {
+			var status struct {
+				HTTP   *bool `json:"dns_enabled"`
+				Stream *bool `json:"stream_dns_enabled"`
+			}
+			resp, err := http.Get(testAdminURL + "ready")
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = json.NewDecoder(resp.Body).Decode(&status)
+			resp.Body.Close()
+			if err == nil && status.HTTP != nil && status.Stream != nil && *status.HTTP == enabled && *status.Stream == enabled {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timeout waiting for DNS mode %t: %v", enabled, err)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if enabled {
+			probe("198.51.100.2")
+		} else {
+			probe("198.51.100.130")
+		}
+	}
+	t.Log("DNS bootstrap and hot reload passed on HTTP, TLS passthrough and MITM")
 }
 
 func startTestEgress(t *testing.T, ctx context.Context, bootstrapURL string) func() {
@@ -204,7 +277,7 @@ func testProxyRestart(t *testing.T, ctx context.Context, c *NetworkController, s
 		case <-gate:
 		}
 		w.Header().Set("Content-Type", "application/json")
-		if err := json.NewEncoder(w).Encode(map[string]any{"policies": policies}); err != nil {
+		if err := json.NewEncoder(w).Encode(map[string]any{"policies": policies, "dns_enabled": cubeletconfig.CubeEgressDNSEnabled()}); err != nil {
 			t.Errorf("write bootstrap dump: %v", err)
 		}
 	}))

@@ -174,6 +174,8 @@ type CommonConf struct {
 	DefaultDNSServers  []string `yaml:"default_dns_servers"`
 	DefaultDNSSearches []string `yaml:"default_dns_searches"`
 	DefaultDNSOptions  []string `yaml:"default_dns_options"`
+	// CubeEgressDNSEnabled selects proxy-side DNS, independently of guest DNS.
+	CubeEgressDNSEnabled *bool `yaml:"cube_egress_dns_enabled"`
 	// GlobalEgressPolicy configures the node-local global egress denylist
 	// enforced by CubeVS eBPF map global_deny_out.
 	GlobalEgressPolicy *GlobalEgressPolicyConf `yaml:"global_egress_policy"`
@@ -400,6 +402,12 @@ func GetConfig() *Config {
 //go:noinline
 func GetCommon() *CommonConf {
 	return GetConfig().Common
+}
+
+// CubeEgressDNSEnabled defaults to true, including for pre-switch configs.
+func CubeEgressDNSEnabled() bool {
+	c := GetConfig()
+	return c == nil || c.Common == nil || c.Common.CubeEgressDNSEnabled == nil || *c.Common.CubeEgressDNSEnabled
 }
 
 // DefaultLivenessProbeEnabled is true unless config turns the envd probe off.

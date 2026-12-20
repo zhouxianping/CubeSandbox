@@ -12,6 +12,7 @@ import (
 	"net/http"
 
 	networkruntime "github.com/tencentcloud/CubeSandbox/Cubelet/network/runtime"
+	cubeletconfig "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/config"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
 )
 
@@ -106,9 +107,11 @@ func (l *local) handleDumpEgressPolicies(w http.ResponseWriter, r *http.Request)
 		policies = map[string]map[string]any{}
 	}
 	resp := struct {
-		Policies map[string]map[string]any `json:"policies"`
+		Policies   map[string]map[string]any `json:"policies"`
+		DNSEnabled bool                      `json:"dns_enabled"`
 	}{
-		Policies: policies,
+		Policies:   policies,
+		DNSEnabled: cubeletconfig.CubeEgressDNSEnabled(),
 	}
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(resp); err != nil {

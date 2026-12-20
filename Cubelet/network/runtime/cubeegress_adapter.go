@@ -23,6 +23,7 @@ import (
 type CubeEgressAdapter interface {
 	Configured() bool
 	Ready(ctx context.Context) error
+	ReconcileDNS(ctx context.Context, enabled bool) error
 	PutPolicy(ctx context.Context, sandboxIP string, sandboxID cubeegress.SandboxID, in *cubeegress.PolicyInput) error
 	GetPolicy(ctx context.Context, sandboxIP string) (cubeegress.PolicyStatus, error)
 	DeletePolicy(ctx context.Context, sandboxIP string, version cubeegress.PolicyVersion) error

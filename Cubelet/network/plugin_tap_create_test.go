@@ -524,10 +524,14 @@ func TestRegisterHTTPExposesEgressPoliciesDumpWithBootstrapShape(t *testing.T) {
 		t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
 	}
 	var resp struct {
-		Policies map[string]map[string]any `json:"policies"`
+		Policies   map[string]map[string]any `json:"policies"`
+		DNSEnabled bool                      `json:"dns_enabled"`
 	}
 	if err := json.NewDecoder(recorder.Body).Decode(&resp); err != nil {
 		t.Fatalf("decode response: %v", err)
+	}
+	if !resp.DNSEnabled {
+		t.Fatal("bootstrap must include the default enabled DNS mode")
 	}
 	policy := resp.Policies["192.168.0.10"]
 	if policy == nil {

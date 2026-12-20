@@ -20,6 +20,9 @@ common:
   # Default search domains / options for guest resolv.conf (e.g. followNodeDns).
   default_dns_searches: []
   default_dns_options: []
+  # Hot-reloaded per node. Resolve authorized names in CubeEgress (default true).
+  # Set false to use the original destination IP. Guest DNS is unchanged.
+  cube_egress_dns_enabled: true
   # Node-local allowlist layered into every sandbox's allow_out_v3 policy.
   # Accepts IPv4 CIDRs (e.g. "10.200.0.0/24") and port-scoped IPv4 targets
   # ("<ip>[/32]:<port>:tcp|udp", "<ip>[/32]:icmp"). Preserves CubeEgress L7
