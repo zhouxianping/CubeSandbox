@@ -66,6 +66,16 @@ function _M.decide()
     }
     f.route = route(f, p)
     if f.route == "rules" and f.sni ~= "" then
+        -- Refuse a denied or unmatched SNI before the internal MITM listener
+        -- signs a leaf certificate. Path and method rules are checked later.
+        local allowed, reason = require("access_phase").precheck_sni(p, f.sni, dst_ip, dst_port)
+        if not allowed then
+            ngx.log(ngx.NOTICE, "[stream] DENY sandbox=", sandbox_ip,
+                    " sni=", tostring(sni),
+                    " port=", tostring(dst_port),
+                    " reason=", tostring(reason))
+            return ngx.exit(ngx.ERROR)
+        end
         ngx.var.cube_proxy_protocol = "on"
         return
     end

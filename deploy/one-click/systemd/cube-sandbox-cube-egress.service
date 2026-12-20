@@ -1,8 +1,8 @@
 [Unit]
 Description=Cube Sandbox cube-egress (transparent MITM proxy)
-After=docker.service network-online.target cube-sandbox-cube-egress-net.service cube-sandbox-cubelet.service
+After=docker.service network-online.target cube-sandbox-cube-egress-net.service cube-sandbox-cube-egress-net-reconcile.service cube-sandbox-cubelet.service
 Requires=docker.service cube-sandbox-cubelet.service
-Wants=network-online.target cube-sandbox-cube-egress-net.service
+Wants=network-online.target cube-sandbox-cube-egress-net.service cube-sandbox-cube-egress-net-reconcile.service
 ConditionPathExists=/usr/local/services/cubetoolbox/.one-click.env
 PartOf=cube-sandbox-control.target cube-sandbox-compute.target
 # Window exceeds Burst * (60s prepare timeout + 2s RestartSec) so repeated

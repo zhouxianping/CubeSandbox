@@ -52,11 +52,16 @@ to one of two TPROXY listeners:
 - **HTTPS `:8443`**: the stream listener prereads ClientHello
   SNI without terminating TLS. When a domain grant or sandbox IP policy allows access,
   the proxy relays encrypted bytes unchanged, preserving the upstream certificate
-  and mTLS. When `rules` govern, the stream goes to `127.0.0.1:18443` for MITM. Only
-  this internal hop uses PROXY protocol to preserve
+  and mTLS. When `rules` govern, stream first checks the SNI against the sandbox
+  policy. A denied or unmatched SNI is refused before the connection reaches
+  `127.0.0.1:18443` for MITM, so CubeEgress does not mint a leaf certificate
+  for it. Only this internal hop uses PROXY protocol to preserve
   the sandbox address and original destination. Never expose this listener.
   The client must trust the CubeEgress CA. The proxy checks `Host == SNI`
   before applying HTTP rules or injecting headers.
+
+Forwarded packets that arrive on `cube-dev` and are not delivered locally
+are dropped (`filter/FORWARD -i cube-dev -j DROP`).
 
 CubeEgress connects to the original IPv4 address and port without resolving
 the name. HTTP `Host` and passthrough SNI do not authenticate the destination.
@@ -110,6 +115,11 @@ Match fields (all optional, AND'd together):
 
 A request must match every present field; absent fields are
 wildcarded.
+
+When any rule uses `match.path`, CubeEgress rejects a raw request path
+that nginx would normalize differently from the bytes forwarded upstream.
+That includes `;`, `\`, `//`, `.` / `..` segments, encoded slashes or dots,
+and double encoding. Query strings are not part of this check.
 
 ### Custom L7 ports
 
@@ -418,8 +428,9 @@ CubeEgress CA. Omitting the CA bake does not bypass MITM; clients that
 do not trust the proxy CA will fail the inspected TLS handshake.
 
 For host-level deployment of the proxy itself (systemd units, CA
-bootstrap, the iptables one-shot service), see the
-[`deploy/one-click`](https://github.com/tencentcloud/CubeSandbox/tree/master/deploy/one-click)
+bootstrap, the iptables one-shot service, and the 30-second
+`cube-sandbox-cube-egress-net-reconcile.timer` self-healing loop), see
+the [`deploy/one-click`](https://github.com/tencentcloud/CubeSandbox/tree/master/deploy/one-click)
 sources — those wire CubeEgress into both the control and compute
 targets automatically.
 
@@ -438,10 +449,10 @@ The proxy modules live under `CubeEgress/lua/`:
 
 | File | Phase | What it does |
 | --- | --- | --- |
-| `cert_signer.lua` | `ssl_certificate_by_lua` | Mints leaf certs for the SNI seen on the wire |
+| `cert_signer.lua` | `ssl_certificate_by_lua` | Mints leaf certs for the SNI seen on the wire after stream has accepted that SNI |
 | `init_worker_phase.lua` / `bootstrap.lua` | `init_worker_by_lua` (worker 0) | Pulls initial sandbox policies from Cubelet embedded network runtime |
-| `access_phase.lua` | `access_by_lua` (`:8080` / `:18443`) | HTTP policy, `Host == SNI` for MITM, injection and original-destination forwarding |
-| `stream_phase.lua` / `passthrough.lua` | `preread_by_lua` / `log_by_lua` (`:8443`) | Route HTTPS by SNI, track passthrough connections and revoke them on policy changes |
+| `access_phase.lua` | `access_by_lua` (`:8080` / `:18443`) | HTTP policy, `Host == SNI` for MITM, path-ambiguity checks, injection and original-destination forwarding |
+| `stream_phase.lua` / `passthrough.lua` | `preread_by_lua` / `log_by_lua` (`:8443`) | Route HTTPS by SNI, refuse a denied MITM SNI before certificate signing, track passthrough connections and revoke them on policy changes |
 | `routing.lua` / `ipv4.lua` | (modules) | Select rules, domain grants or IP fallback; parse IPv4 addresses and CIDRs |
 | `policy.lua` / `port_scheme.lua` | (modules) | In-memory policy store (subsystem-isolated `http`/`stream` shared dicts) and `(port, scheme)` matcher |
 | `policy_sync.lua` | (module) | Apply revision-checked policy updates in both HTTP and stream |

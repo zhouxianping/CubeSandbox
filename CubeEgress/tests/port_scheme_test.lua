@@ -313,4 +313,96 @@ do
     _G.ngx = prev_ngx
 end
 
+-- TLS handshake SNI precheck runs in stream before the internal MITM listener
+-- signs a leaf certificate. Path and method denies are deferred to HTTP.
+local precheck_pol = {
+    policy_id = "p-precheck",
+    rules = {
+        {id = "deny-evil", match = {sni = "evil.example.com"}, action = {allow = false}},
+        {id = "deny-path", match = {sni = "api.example.com", path = "/admin/*"}, action = {allow = false}},
+        {id = "allow-api", match = {sni = "api.example.com"}, action = {allow = true}},
+        {id = "allow-ip", match = {host = "1.2.3.4", port = 8443, scheme = "https"}, action = {allow = true}},
+    },
+}
+local pre_ok, pre_reason = access._precheck_sni_with_policy(precheck_pol, "api.example.com", "9.9.9.9", 443)
+assert_true(pre_ok, "allowed SNI should pass precheck: " .. tostring(pre_reason))
+pre_ok, pre_reason = access._precheck_sni_with_policy(precheck_pol, "evil.example.com", "9.9.9.9", 443)
+assert_false(pre_ok, "denied SNI must fail precheck")
+assert_eq(pre_reason, "rule_deny", "denied SNI reason")
+pre_ok, pre_reason = access._precheck_sni_with_policy(precheck_pol, "other.example.com", "9.9.9.9", 443)
+assert_false(pre_ok, "unmatched SNI must fail precheck")
+assert_eq(pre_reason, "no_rule_match", "unmatched SNI reason")
+pre_ok, pre_reason = access._precheck_sni_with_policy(precheck_pol, nil, "1.2.3.4", 8443)
+assert_false(pre_ok, "no-SNI handshake must fail precheck")
+assert_eq(pre_reason, "invalid_sni", "no-SNI reason")
+
+-- Trailing-dot FQDN canonicalization already lives in routing.valid_domain /
+-- routing.domain_match. A trailing-dot SNI must not bypass a deny rule.
+local routing = require "routing"
+assert_true(routing.valid_domain("Example.COM."), "strip single trailing dot")
+assert_false(routing.valid_domain("example.com.."), "reject double trailing dots")
+assert_false(routing.valid_domain("."), "reject bare dot")
+assert_false(routing.valid_domain("bad host.com"), "reject whitespace in host")
+assert_true(routing.domain_match("evil.example.com", "evil.example.com."), "exact deny matches trailing dot")
+assert_true(routing.domain_match("evil.example.com.", "evil.example.com"), "pattern trailing dot matches bare host")
+assert_true(routing.domain_match("*.example.com", "sub.example.com."), "wildcard matches trailing-dot subdomain")
+assert_false(routing.domain_match("*.example.com", "example.com."), "wildcard still excludes trailing-dot apex")
+assert_false(routing.domain_match("evil.example.com", "evil.example.com.."), "double trailing dot rejected")
+
+pre_ok, pre_reason = access._precheck_sni_with_policy(precheck_pol, "evil.example.com.", "9.9.9.9", 443)
+assert_false(pre_ok, "trailing-dot SNI must NOT bypass deny rule")
+assert_eq(pre_reason, "rule_deny", "trailing-dot SNI deny reason")
+pre_ok, pre_reason = access._precheck_sni_with_policy(precheck_pol, "api.example.com.", "9.9.9.9", 443)
+assert_true(pre_ok, "trailing-dot allowed SNI still passes precheck")
+pre_ok, pre_reason = access._precheck_sni_with_policy(precheck_pol, "api.example.com..", "9.9.9.9", 443)
+assert_false(pre_ok, "double-trailing-dot SNI must fail precheck")
+assert_eq(pre_reason, "invalid_sni", "double-trailing-dot SNI reason")
+
+ok, err = validate({rule("double-dot", {host = "api.example.com..", port = 443, scheme = "https"})})
+assert_false(ok, "double trailing dot host in policy must be rejected")
+
+-- Path ambiguity guard for policies with match.path rules.
+assert_true(access._policy_has_path_rule(precheck_pol), "policy with match.path detected")
+assert_false(access._policy_has_path_rule({rules = {{id = "r1", match = {host = "a.com"}, action = {allow = true}}}}),
+    "policy without match.path not flagged")
+local path_ok, path_err = access._check_raw_request_path("/v1/chat/completions?foo=a;b&next=/../admin")
+assert_true(path_ok, "normal path with special chars in query string must pass: " .. tostring(path_err))
+path_ok, path_err = access._check_raw_request_path("/v1/items/hello%20world")
+assert_true(path_ok, "normal percent-encoded space must pass: " .. tostring(path_err))
+for _, bad_case in ipairs({
+    {"/public/..;/admin",     "ambiguous_path_semicolon"},
+    {"/public/../admin",      "ambiguous_path_dot_segment"},
+    {"/public/./admin",       "ambiguous_path_dot_segment"},
+    {"/public/..",            "ambiguous_path_dot_segment"},
+    {"/public//admin",        "ambiguous_path_duplicate_slash"},
+    {"/public\\admin",        "ambiguous_path_backslash"},
+    {"/public/%2e%2e/admin",  "ambiguous_path_encoded_dot"},
+    {"/public%2fadmin",       "ambiguous_path_encoded_slash"},
+    {"/public%5cadmin",       "ambiguous_path_backslash"},
+    {"/public%3badmin",       "ambiguous_path_semicolon"},
+    {"/public%252fadmin",     "ambiguous_path_double_encoding"},
+    {"/public%00admin",       "ambiguous_path_control_char"},
+    {"/public%ZZadmin",       "ambiguous_path_bad_encoding"},
+}) do
+    local ok_p, err_p = access._check_raw_request_path(bad_case[1])
+    assert_false(ok_p, "ambiguous path must be rejected: " .. bad_case[1])
+    assert_eq(err_p, bad_case[2], "ambiguous path reason for " .. bad_case[1])
+end
+
+-- ssl_certificate_by_lua_block must never access ngx.var.* (OpenResty disables
+-- ngx.var in ssl_certificate_by_lua* and aborts every TLS handshake with
+-- TLSV1_ALERT_INTERNAL_ERROR). Stream performs the SNI policy precheck.
+do
+    local f = assert(io.open("nginx.conf", "rb"))
+    local conf = f:read("*a")
+    f:close()
+    local ssl_block = conf:match("ssl_certificate_by_lua_block%s*(%b{})")
+    assert_true(ssl_block ~= nil, "ssl_certificate_by_lua_block not found in nginx.conf")
+    local ssl_code = ssl_block:gsub("%-%-[^\n]*", "")
+    assert_false(ssl_code:find("ngx%.var", 1) ~= nil,
+        "ssl_certificate_by_lua_block must not access ngx.var.*")
+    assert_true(ssl_block:find("cert_signer.serve", 1, true) ~= nil,
+        "ssl_certificate_by_lua_block must still mint the leaf certificate")
+end
+
 print("port_scheme_test: PASS")

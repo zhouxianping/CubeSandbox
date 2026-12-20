@@ -37,9 +37,13 @@ CubeVS 将[选中的 TCP 连接](./network-policy.md#哪些流量会进入-cubee
 - **HTTP `:8080`**：检查 Host 头并执行选中的策略。
 - **HTTPS `:8443`**：stream 监听器预读 ClientHello SNI，不终止 TLS。
   由域名授权或沙箱 IP 策略放行时，代理原样透传加密字节，保留上游证书和 mTLS。
-  由 `rules` 管辖时转至 `127.0.0.1:18443` 做 MITM。仅此内部链路使用
-  PROXY 协议传递沙箱地址和原目的地址。切勿对外暴露此监听器。
+  由 `rules` 管辖时，stream 先按沙箱策略检查 SNI。被拒绝或未匹配的 SNI
+  在进入 `127.0.0.1:18443` 做 MITM 之前即被拒绝，因此不会为其签发 leaf 证书。
+  仅此内部链路使用 PROXY 协议传递沙箱地址和原目的地址。切勿对外暴露此监听器。
   客户端必须信任 CubeEgress CA。代理在执行 HTTP 规则和注入请求头前校验 `Host == SNI`。
+
+从 `cube-dev` 进入、且未在本机交付的转发报文会被丢弃
+（`filter/FORWARD -i cube-dev -j DROP`）。
 
 CubeEgress 连接原目的 IPv4 地址和端口，不自行解析域名。HTTP `Host` 和透传 SNI
 不能证明目标归属于该域名。HTTPS MITM 按原始 SNI 校验上游证书。
@@ -89,6 +93,9 @@ with Sandbox.create(network={"rules": rules}) as sb:
 | `path` | string | 匹配 `ngx.var.uri`；默认精确匹配，或以单个 `*` 结尾的前缀匹配（如 `/v1/*` 同时命中 `/v1/chat` 和 `/v1/embeddings`） |
 
 请求要同时满足所有出现的字段；未出现的字段视作通配。
+
+只要有规则使用 `match.path`，CubeEgress 就会拒绝 nginx 规范化结果与转发给上游的原始字节不一致的请求路径。
+这包括 `;`、`\`、`//`、`.` / `..` 路径段、编码后的斜杠或点，以及双重编码。查询字符串不参与这项检查。
 
 ### 自定义 L7 端口
 
@@ -350,7 +357,8 @@ SDK 命令使用 envd 单独初始化的环境，具体生命周期见下文。
 透传仍经过 CubeEgress，但不需要信任其 CA。关闭模板 CA 预置不会跳过 MITM；
 客户端若不信任代理 CA，需要检查的 TLS 握手就会失败。
 
-代理本身的部署（systemd 单元、CA 引导、iptables oneshot 服务）见
+代理本身的部署（systemd 单元、CA 引导、iptables oneshot 服务及每 30 秒运行一次的
+`cube-sandbox-cube-egress-net-reconcile.timer` 自愈定时任务）见
 [`deploy/one-click`](https://github.com/tencentcloud/CubeSandbox/tree/master/deploy/one-click)
 源码 —— 那一套会自动把 CubeEgress 接到 control 和 compute target
 里。
@@ -369,10 +377,10 @@ SDK 命令使用 envd 单独初始化的环境，具体生命周期见下文。
 
 | 文件 | Phase | 作用 |
 | --- | --- | --- |
-| `cert_signer.lua` | `ssl_certificate_by_lua` | 按 SNI 现场签发 leaf 证书 |
+| `cert_signer.lua` | `ssl_certificate_by_lua` | 在 stream 接受该 SNI 后，按 SNI 现场签发 leaf 证书 |
 | `init_worker_phase.lua` / `bootstrap.lua` | `init_worker_by_lua`（worker 0）| 启动时从 Cubelet 内置 network runtime 拉取沙箱初始策略 |
-| `access_phase.lua` | `access_by_lua`（`:8080` / `:18443`）| HTTP 策略、MITM 的 `Host == SNI` 校验、注入及按原目的地址转发 |
-| `stream_phase.lua` / `passthrough.lua` | `preread_by_lua` / `log_by_lua`（`:8443`）| HTTPS 按 SNI 分流，跟踪透传连接并在策略变更时撤销不再允许的连接 |
+| `access_phase.lua` | `access_by_lua`（`:8080` / `:18443`）| HTTP 策略、MITM 的 `Host == SNI` 校验、歧义路径检查、注入及按原目的地址转发 |
+| `stream_phase.lua` / `passthrough.lua` | `preread_by_lua` / `log_by_lua`（`:8443`）| HTTPS 按 SNI 分流，在签发证书前拒绝被策略拒绝的 MITM SNI，跟踪透传连接并在策略变更时撤销不再允许的连接 |
 | `routing.lua` / `ipv4.lua` | （模块）| 选择规则、域名放行或 IP 回退路径，解析 IPv4 地址和 CIDR |
 | `policy.lua` / `port_scheme.lua` | （模块）| 内存策略存储（`http`/`stream` 独立 shared dict）与 `(port, scheme)` 匹配 |
 | `policy_sync.lua` | （模块）| 在 HTTP 和 stream 两侧校验策略版本并应用更新 |

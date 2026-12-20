@@ -114,6 +114,20 @@ require_modules() {
     done
 }
 
+# Fail-closed guard: packets redirected by CubeVS into cube-dev ingress are
+# only ever meant for local delivery (TPROXY into CubeEgress or host INPUT),
+# never to be forwarded out another NIC. Installing this rule at the head of
+# filter/FORWARD ensures that even if TRANSPROXY or ip rule is temporarily
+# absent or flushed by a host firewall reload, L7-steered traffic is dropped
+# rather than silently forwarded fail-open. Deliberately NOT removed on `down`.
+install_forward_drop() {
+    if ! iptables -t filter -C FORWARD -i "${INGRESS_IFACE}" -j DROP 2>/dev/null; then
+        iptables -t filter -I FORWARD -i "${INGRESS_IFACE}" -j DROP
+    fi
+    iptables -t filter -C FORWARD -i "${INGRESS_IFACE}" -j DROP 2>/dev/null \
+        || fatal "filter/FORWARD drop rule for ${INGRESS_IFACE} missing after install"
+}
+
 # Build the steering rules into a scratch chain and only swap it into the live
 # chain once every rule is verified present. Flushing and rebuilding the live
 # chain in place would be non-atomic: if the second (HTTPS) rule failed after
@@ -254,6 +268,10 @@ remove_legacy_dport_routing() {
 }
 
 show_status() {
+    log "=== filter/FORWARD (${INGRESS_IFACE} fail-closed guard) ==="
+    iptables -t filter -L FORWARD -n -v --line-numbers 2>/dev/null \
+        | grep -E "(${INGRESS_IFACE}|^Chain|^num)" || true
+
     log "=== mangle/${CHAIN} ==="
     iptables -t mangle -L "${CHAIN}" -n -v --line-numbers 2>/dev/null \
         || log "(chain absent)"
@@ -276,6 +294,7 @@ main() {
             require_root
             require_iface
             require_modules
+            install_forward_drop
             install_chain
             install_routing
             remove_legacy_dport_routing

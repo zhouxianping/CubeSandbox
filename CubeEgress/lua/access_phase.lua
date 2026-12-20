@@ -69,6 +69,77 @@ local function path_match(pattern, value)
     return pattern == value
 end
 
+-- Returns true if the policy contains at least one rule with a path constraint.
+local function policy_has_path_rule(p)
+    if type(p) ~= "table" or type(p.rules) ~= "table" then
+        return false
+    end
+    for _, r in ipairs(p.rules) do
+        if type(r) == "table" and type(r.match) == "table" and r.match.path ~= nil then
+            return true
+        end
+    end
+    return false
+end
+
+-- Reject raw request paths that can cause parser differentials between nginx's
+-- normalized $uri (used by path_match) and the raw $request_uri forwarded by
+-- proxy_pass (e.g. Tomcat/Spring ";", IIS "\", double-encoding, dot segments,
+-- encoded slashes/dots, duplicate slashes). Only inspects the path before "?".
+local function check_raw_request_path(raw_uri)
+    if type(raw_uri) ~= "string" or raw_uri == "" then
+        return true, nil
+    end
+    local q = string.find(raw_uri, "?", 1, true)
+    local raw_path = q and string.sub(raw_uri, 1, q - 1) or raw_uri
+    if raw_path == "" or string.sub(raw_path, 1, 1) ~= "/" then
+        return false, "invalid_request_path"
+    end
+    if string.find(raw_path, "[%c]") then
+        return false, "ambiguous_path_control_char"
+    end
+    if string.find(raw_path, ";", 1, true) then
+        return false, "ambiguous_path_semicolon"
+    end
+    if string.find(raw_path, "\\", 1, true) then
+        return false, "ambiguous_path_backslash"
+    end
+    if string.find(raw_path, "//", 1, true) then
+        return false, "ambiguous_path_duplicate_slash"
+    end
+    if string.find(raw_path, "/./", 1, true)
+       or string.find(raw_path, "/../", 1, true)
+       or string.sub(raw_path, -2) == "/."
+       or string.sub(raw_path, -3) == "/.." then
+        return false, "ambiguous_path_dot_segment"
+    end
+    local idx = 1
+    while true do
+        local pos = string.find(raw_path, "%", idx, true)
+        if not pos then break end
+        local hex = string.sub(raw_path, pos + 1, pos + 2)
+        if #hex ~= 2 or not string.match(hex, "^[0-9A-Fa-f][0-9A-Fa-f]$") then
+            return false, "ambiguous_path_bad_encoding"
+        end
+        local lhex = string.lower(hex)
+        if lhex == "00" then
+            return false, "ambiguous_path_control_char"
+        elseif lhex == "2f" then
+            return false, "ambiguous_path_encoded_slash"
+        elseif lhex == "5c" then
+            return false, "ambiguous_path_backslash"
+        elseif lhex == "3b" then
+            return false, "ambiguous_path_semicolon"
+        elseif lhex == "2e" then
+            return false, "ambiguous_path_encoded_dot"
+        elseif lhex == "25" then
+            return false, "ambiguous_path_double_encoding"
+        end
+        idx = pos + 3
+    end
+    return true, nil
+end
+
 -- ---------- match evaluation ----------
 
 -- Returns true if every constraint in `m` passes against `ctx`. `is_allow`
@@ -221,6 +292,7 @@ local function build_ctx()
         host         = routing.authority_host(ngx.var.http_host, dst_port),
         method       = ngx.var.request_method,
         path         = ngx.var.uri,
+        raw_uri      = ngx.var.request_uri,
         dst_ip       = dst_ip,
         dst_port     = dst_port,
         scheme       = ngx.var.scheme,
@@ -382,6 +454,17 @@ function _M.decide()
         return deny(reason, decision)
     end
 
+    -- Path rules match nginx's normalized $uri, while proxy_pass forwards the
+    -- raw request target. Reject ambiguous raw paths before that split can
+    -- bypass a match.path rule.
+    if policy_has_path_rule(p) then
+        local path_ok, path_err = check_raw_request_path(ctx.raw_uri)
+        if not path_ok then
+            decision.security_event = true
+            return deny(path_err, decision)
+        end
+    end
+
     local route = routing.decide(p, ctx.scheme, ctx.host, ctx.dst_ip, ctx.dst_port)
     if ctx.scheme == "http" and (route == "domain" or route == "ip") then
         return allow(decision)
@@ -411,7 +494,54 @@ function _M.decide()
     return deny("no_rule_match", decision)
 end
 
--- Exposed for unit-testing the matcher in isolation.
-_M._rule_matches = rule_matches
+-- HTTPS MITM precheck. The internal TLS listener cannot see the sandbox
+-- address or original destination during ssl_certificate_by_lua, so stream
+-- calls this before forwarding the ClientHello to 127.0.0.1:18443. A denied
+-- or unmatched SNI is refused before cert_signer.serve().
+-- Path- and method-scoped denies cannot be decided until the HTTP request.
+local function precheck_sni_with_policy(p, sni, dst_ip, dst_port)
+    if type(p) ~= "table" or type(p.rules) ~= "table" then
+        return false, "no_policy_for_sandbox"
+    end
+    if not routing.valid_domain(sni) then
+        return false, "invalid_sni"
+    end
+    for _, r in ipairs(p.rules) do
+        local m = r.match
+        if type(m) == "table" and type(r.action) == "table" then
+            local is_allow = r.action.allow == true
+            if port_scheme.matches_rule(m, is_allow, dst_port, "https") then
+                local id_ok = true
+                if m.sni ~= nil and not routing.domain_match(m.sni, sni) then
+                    id_ok = false
+                end
+                if id_ok and m.host ~= nil then
+                    local host = routing.rule_host(m)
+                    if not host or not routing.domain_match(host, sni) then
+                        id_ok = false
+                    end
+                end
+                if id_ok then
+                    if is_allow then
+                        return true, r.id
+                    elseif m.method == nil and m.path == nil then
+                        return false, "rule_deny"
+                    end
+                end
+            end
+        end
+    end
+    return false, "no_rule_match"
+end
+
+function _M.precheck_sni(p, sni, dst_ip, dst_port)
+    return precheck_sni_with_policy(p, sni, dst_ip, dst_port)
+end
+
+-- Exposed for unit-testing in isolation.
+_M._policy_has_path_rule     = policy_has_path_rule
+_M._check_raw_request_path   = check_raw_request_path
+_M._rule_matches             = rule_matches
+_M._precheck_sni_with_policy = precheck_sni_with_policy
 
 return _M
