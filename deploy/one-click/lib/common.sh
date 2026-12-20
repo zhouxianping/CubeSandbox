@@ -825,7 +825,8 @@ apply_one_click_ops_ratio_intent() {
 }
 
 # Stage Cubelet/dynamicconf/conf.yaml. Upgrades preserve node-local network
-# settings (global_egress_policy, default_dns_servers, operator_allow_out);
+# settings (global_egress_policy, default_dns_servers, operator_allow_out,
+# cube_egress_dns_enabled);
 # installs reset to the packaged defaults.
 configure_cubelet_network() {
   local mode="$1" prefix="$2" package="$3" config="Cubelet/dynamicconf/conf.yaml"

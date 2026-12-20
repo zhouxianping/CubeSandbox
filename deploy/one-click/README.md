@@ -193,6 +193,7 @@ One-click does not create an extra global `configs/` layer on the target machine
 - `Cubelet/dynamicconf/` → `Cubelet/dynamicconf/`
 - `CUBE_L7_MARK_{HTTP,HTTPS,MASK}` (env) → `/etc/cubeegress/l7-marks.conf` — the L7 egress skb->mark values shared by Cubelet's embedded network runtime eBPF dataplane (which stamps `skb->mark`) and the `cube-egress-iptables-init` TPROXY rules (which match it). Both read the same file, and both validate the values (`HTTP != HTTPS`, bits confined to the mask). See `env.example` for the shipped defaults and how to override them.
 - `CUBE_SANDBOX_NETWORK_CIDR` sets the shared network for Cubelet, CubeEgress and TPROXY.
+- Quickcheck and the Kubernetes network probes run `cube-egress-iptables-init.sh check` (read-only): ingress interface, FORWARD drop, PREROUTING jump, both TPROXY targets, fwmark rules and local route. After initial setup, `cube-sandbox-cube-egress-net-reconcile.timer` runs `reconcile` every 30 seconds to repair only drifted components and verify the result.
 - Upgrade the CubeEgress image with the scripts: startup and quickcheck require `/admin/v1/ready` (HTTP and stream policies), not just `/admin/v1/health` (liveness). See [egress migration and rollback limits](../../docs/guide/network-policy.md#upgrade-compatibility).
 - `CubeAPI/bin/cube-api` → `/usr/local/services/cubetoolbox/CubeAPI/bin/cube-api`
 - `support/` → `/usr/local/services/cubetoolbox/support/`
@@ -323,6 +324,12 @@ After a control-node installation, open the dashboard at:
 http://<target-host>:12088
 ```
 
+### CubeEgress upstream DNS
+
+Set `common.cube_egress_dns_enabled` in `Cubelet/dynamicconf/conf.yaml` on each compute node. Fresh installs and older files without the key default to `true`. Upgrades preserve explicit `false`. Cubelet hot-reloads the switch for HTTP, HTTPS inspection and new TLS passthrough connections. When disabled, authorized traffic uses the guest's original destination IP. This does not change guest DNS or L7 authorization.
+
+When the switch is on, CubeEgress resolves authorized names with its own IPv4 resolvers. The proxy uses host `/etc/resolv.conf` unless `CUBE_EGRESS_DNS_RESOLVERS` is set to a comma-separated IPv4 list in `.env` or the installed `.one-click.env`. `--mode=upgrade` preserves an unchanged override. After a live change, restart `cube-sandbox-cube-egress.service`; nameservers are cached for the process lifetime. This override does not change guest DNS. Details are in [Egress Proxy](../../docs/guide/security-proxy.md#how-it-intercepts).
+
 ### Platform global egress policy
 
 Edit `common.global_egress_policy` only in `Cubelet/dynamicconf/conf.yaml` on
@@ -330,7 +337,7 @@ each compute node. Neither `install.sh` nor `install-compute.sh` accepts a
 denylist override. `--mode=install` resets `Cubelet/dynamicconf/conf.yaml` to
 the packaged defaults (`deny_enabled: false`, 14 prefilled IPv4 CIDRs).
 `--mode=upgrade` preserves existing `common.global_egress_policy`,
-`common.default_dns_servers`, and `common.operator_allow_out` verbatim; only a
+`common.default_dns_servers`, `common.cube_egress_dns_enabled`, and `common.operator_allow_out` verbatim; only a
 missing field uses the package default. An omitted, `null` or empty `deny_out`
 in an existing policy denies nothing. Set `deny_enabled: false` to disable
 enforcement without losing the list.

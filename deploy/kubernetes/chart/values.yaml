@@ -1182,6 +1182,10 @@ cubeEgress:
   # cube_egress_admin_url in sync (chart sets CUBE_EGRESS_ADMIN_PORT on both).
   adminPort: 9091
   bootstrapURL: http://127.0.0.1:9998/v1/policies/dump
+  # IPv4 DNS servers for CubeEgress upstream lookups only. Empty uses the
+  # compute Pod /etc/resolv.conf. Changing this list recreates the compute Pod.
+  # Does not change guest DNS. Keep the same list on helm upgrade.
+  dnsResolvers: []
   debugDump: false
   ca:
     # Supported modes:

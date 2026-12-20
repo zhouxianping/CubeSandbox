@@ -870,15 +870,16 @@ durations, see [Distributed Tracing](https://cubesandbox.com/guide/tracing) /
 CubeEgress always runs inside the Cube Node Big Pod:
 
 - `cube-egress` mounts `/etc/cube/ca` and exposes the loopback admin API on `127.0.0.1:9091` by default (`cubeEgress.adminPort` / `CUBE_EGRESS_ADMIN_PORT`);
-- `cube-egress-net` waits for the `cube-dev` interface, applies the upstream `CubeEgress/scripts/cube-egress-iptables-init.sh` rules, periodically reapplies them, and removes them on Pod termination;
+- `cube-egress-net` waits for `cube-dev` and installs the network rules. Every `cubeEgress.network.reapplyIntervalSeconds` (default 30), it checks the live state and repairs only drifted components. Both network probes use the same read-only `cube-egress-iptables-init.sh check` as one-click quickcheck (interface, FORWARD drop, PREROUTING jump, TPROXY targets, fwmark rules and local route);
 - CubeMaster and CubeAPI both mount the same CA Secret at `/etc/cube/ca` so template CA bake and AgentHub/OpenClaw CA injection use the same trust root.
 
 Set `cubeNode.network.cidr` for Cubelet and both egress containers. TPROXY and
 the listeners use its first usable address; remove `cubeEgress.network.tproxyOnIP`.
 Keep the MITM listener (`127.0.0.1:18443`) and policy sync volume private.
 
-Upgrade the chart and CubeEgress image together. Older images lack the
-`/admin/v1/ready` probe, which checks both HTTP and stream policy readiness.
+Upgrade the chart, `cube-egress-net` and CubeEgress images together. The network
+helper must support `check` and `reconcile`; CubeEgress must expose
+`/admin/v1/ready` for both HTTP and stream policy readiness.
 When reusing values, remove stale probe port overrides (default: `cubeEgress.adminPort`)
 and any readiness override pointing to `/admin/v1/health` (liveness only).
 Review [egress migration and rollback limits](../../../docs/guide/network-policy.md#upgrade-compatibility).
@@ -1025,6 +1026,16 @@ current Operator. See [stalled rollout recovery](https://cubesandbox.com/guide/k
 - external DNS or load balancer records.
 
 Clean those items using the platform runbook for the target environment.
+
+### CubeEgress upstream DNS
+
+Edit `common.cube_egress_dns_enabled` in each node's `Cubelet/dynamicconf/conf.yaml`. It defaults to `true` when missing or newly installed. Upgrades and Pod recreation using the same toolbox hostPath preserve explicit values. Cubelet hot-reloads the switch. `false` keeps the guest's original IP after authorization.
+
+When the switch is on, CubeEgress resolves authorized names with IPv4 nameservers from the compute Pod `/etc/resolv.conf`, unless `cubeEgress.dnsResolvers` lists explicit IPv4 addresses. An empty list keeps Pod DNS. IPv6 nameservers are ignored. Changing the list requires compute Pod recreation. The override does not change guest DNS. Keep the same list in upgrade values; omitting it returns the proxy to Pod DNS.
+
+在每台计算节点的 `Cubelet/dynamicconf/conf.yaml` 中修改 `common.cube_egress_dns_enabled`，无需重启。新装及缺少该项时默认开启；使用同一 toolbox hostPath 升级或重建 Pod 时保留原值。设为 `false` 后，代理在授权通过后使用沙箱原目的 IP。
+
+开关开启时，CubeEgress 默认使用计算 Pod `/etc/resolv.conf` 中的 IPv4 解析器；`cubeEgress.dnsResolvers` 可改为显式 IPv4 列表，空列表继续使用 Pod DNS。IPv6 解析器会被忽略。修改该列表后需重建计算 Pod。覆盖不改变沙箱 DNS。升级 values 需保留同一列表，省略后代理回到 Pod DNS。
 
 ### Platform global egress policy and node allowlist
 

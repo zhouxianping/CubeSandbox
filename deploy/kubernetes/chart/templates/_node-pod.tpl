@@ -249,6 +249,8 @@
             {{- include "cube.timezoneEnv" . | nindent 12 }}
             - name: CUBE_EGRESS_BOOTSTRAP_URL
               value: {{ .Values.cubeEgress.bootstrapURL | quote }}
+            - name: CUBE_EGRESS_DNS_RESOLVERS
+              value: {{ .Values.cubeEgress.dnsResolvers | default (list) | join "," | quote }}
             - name: CUBE_SANDBOX_NETWORK_CIDR
               value: {{ .Values.cubeNode.network.cidr | quote }}
             - name: CUBE_EGRESS_DEBUG_DUMP

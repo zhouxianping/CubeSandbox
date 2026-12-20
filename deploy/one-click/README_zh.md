@@ -184,6 +184,7 @@ one-click 不会在目标机额外创建一层全局 `configs/`，而是直接�
 - `Cubelet/dynamicconf/` -> `Cubelet/dynamicconf/`
 - `CUBE_L7_MARK_{HTTP,HTTPS,MASK}`（环境变量） -> `/etc/cubeegress/l7-marks.conf` —— L7 egress 的 skb->mark 值，由 Cubelet 内置 network runtime 的 eBPF 数据面（负责打标）与 `cube-egress-iptables-init` 的 TPROXY 规则（负责匹配）共用。两侧读取同一文件并各自校验（`HTTP != HTTPS`、取值只能落在 mask 位内）。默认值与覆盖方式见 `env.example`。
 - `CUBE_SANDBOX_NETWORK_CIDR` 为 Cubelet、CubeEgress 和 TPROXY 设置同一网段。
+- Quickcheck 和 Kubernetes 网络探针统一运行 `cube-egress-iptables-init.sh check`，只读检查入口网卡、FORWARD 丢弃规则、PREROUTING 跳转、两条 TPROXY 规则、fwmark 策略路由规则和本地路由。首次安装后，`cube-sandbox-cube-egress-net-reconcile.timer` 每 30 秒执行 `reconcile`，只修复发生漂移的部分并复查结果。
 - 请同步升级 CubeEgress 镜像和脚本：启动检查和 quickcheck 要求 `/admin/v1/ready` 返回就绪（HTTP 和 stream 策略均已就绪），不能只检查 `/admin/v1/health`（存活）。参见[出网策略迁移与回滚限制](../../docs/zh/guide/network-policy.md#升级兼容性)。
 - `CubeAPI/bin/cube-api` -> `/usr/local/services/cubetoolbox/CubeAPI/bin/cube-api`
 - `support/` -> `/usr/local/services/cubetoolbox/support/`
@@ -331,9 +332,15 @@ aws s3 rb s3://cube-s3lvol --force    # 或 AWS CLI
 http://<target-host>:12088
 ```
 
+### CubeEgress 自主 DNS 解析
+
+在各计算节点的 `Cubelet/dynamicconf/conf.yaml` 中设置 `common.cube_egress_dns_enabled`。全新安装和旧文件缺少该项时默认 `true`；升级保留显式配置的 `false`。Cubelet 自动热加载，新 HTTP 请求、HTTPS 检查请求和新建 TLS 透传连接按新设置选址。关闭时，授权通过后使用沙箱原目的 IP，不改变沙箱 DNS 或 L7 授权。
+
+开关开启时，CubeEgress 用自己的 IPv4 解析器解析获准域名。未设置覆盖时使用宿主机 `/etc/resolv.conf`。可在 `.env` 或已安装的 `.one-click.env` 中将 `CUBE_EGRESS_DNS_RESOLVERS` 设为逗号分隔的 IPv4 地址。`--mode=upgrade` 会保留未改动的覆盖值。运行中修改后需重启 `cube-sandbox-cube-egress.service`，解析器列表按进程缓存。该覆盖不改变沙箱 DNS。详见[出网安全代理](../../docs/zh/guide/security-proxy.md#拦截链路)。
+
 ### 平台全局出网黑名单
 
-全局黑名单只在各计算节点的 `Cubelet/dynamicconf/conf.yaml` 中修改。`install.sh` 和 `install-compute.sh` 均不接受黑名单参数。`--mode=install` 会将 `Cubelet/dynamicconf/conf.yaml` 重置为安装包默认值（`deny_enabled: false`，预填 14 条 IPv4 网段）；`--mode=upgrade` 会原样保留已有的 `common.global_egress_policy`、`common.default_dns_servers` 与 `common.operator_allow_out`，仅对缺失字段采用安装包默认值。已有策略中省略 `deny_out`、设为 `null` 或 `[]` 均不拦截任何网段。要关闭黑名单但保留列表，只将 `deny_enabled` 改为 `false`。
+全局黑名单只在各计算节点的 `Cubelet/dynamicconf/conf.yaml` 中修改。`install.sh` 和 `install-compute.sh` 均不接受黑名单参数。`--mode=install` 会将 `Cubelet/dynamicconf/conf.yaml` 重置为安装包默认值（`deny_enabled: false`，预填 14 条 IPv4 网段）；`--mode=upgrade` 会原样保留已有的 `common.global_egress_policy`、`common.default_dns_servers`、`common.cube_egress_dns_enabled` 与 `common.operator_allow_out`，仅对缺失字段采用安装包默认值。已有策略中省略 `deny_out`、设为 `null` 或 `[]` 均不拦截任何网段。要关闭黑名单但保留列表，只将 `deny_enabled` 改为 `false`。
 
 升级请使用 `--mode=upgrade`。安装脚本在停服前使用新包中的 `cubecli` 校验暂存的 `common.global_egress_policy` 与 `common.operator_allow_out`（包括继承的配置），无效配置会中止升级。旧配置在覆盖前备份到 `<安装目录>/.backup/upgrade-<时间戳>/Cubelet/dynamicconf/conf.yaml`。
 

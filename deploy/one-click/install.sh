@@ -2742,6 +2742,7 @@ if [[ -n "${CUBE_SANDBOX_CUBE_ROUTER_CIDR:-}" ]]; then
   upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_SANDBOX_CUBE_ROUTER_CIDR" "${CUBE_SANDBOX_CUBE_ROUTER_CIDR}"
 fi
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_EGRESS_ADMIN_PORT" "${CUBE_EGRESS_ADMIN_PORT}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_EGRESS_DNS_RESOLVERS" "${CUBE_EGRESS_DNS_RESOLVERS:-}"
 # The unit reads only .one-click.env; persist these so process-env-only
 # values also reach it.
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_EGRESS_NET_WAIT_TIMEOUT" "${CUBE_EGRESS_NET_WAIT_TIMEOUT:-300}"
