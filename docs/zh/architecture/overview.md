@@ -104,6 +104,7 @@ CubeProxy 按已发布的路由转发流量。已鉴权的请求没有可拨路�
 CubeEgress（OpenResty + Lua）通过 TPROXY 接收选定的 HTTP 和 HTTPS 连接：
 
 - **域名过滤**——按 SNI、host、method、scheme 或 path 放行/拒绝。
+- **自主 DNS**——默认解析获准的 Host 或 SNI，使用 A 记录中的 IPv4 地址和原目的端口回源。IP 回退和 IPv4 字面量沿用原目的地址。
 - **凭据注入**——追加 `Authorization` 头，使密钥永不进入沙箱。
 - **访问审计**——可将代理判定记录到每台主机的 JSONL 审计日志。
 

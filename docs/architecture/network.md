@@ -68,7 +68,7 @@ graph LR
     B -->|TC ingress| C["from_cube<br/>(mvmtap.bpf.c)"]
     C -->|Direct SNAT| D["Host NIC"]
     C -->|TCP steering| P["cube-dev / TPROXY / CubeEgress"]
-    P -->|Original IPv4 and port| E
+    P -->|DNS A record or original IPv4,<br/>original port| E
     D --> E["External Network"]
 ```
 
@@ -78,7 +78,7 @@ graph LR
 2. The packet enters the TAP device and hits the `from_cube` TC ingress filter.
 3. `from_cube` checks the destination. If it is the sandbox gateway (`169.254.68.5`), the filter redirects the packet into `cube-dev` so the host stack can handle it.
 4. For all other destinations, `from_cube`:
-   - **Checks policy** against global maps, then `allow_out_v3` and `deny_out` (§5–6). Steered TCP goes to `cube-dev` and TPROXY instead of direct NAT.
+   - **Checks policy** against global maps, then `allow_out_v3` and `deny_out` (§5–6). Steered TCP goes to `cube-dev` and TPROXY instead of direct NAT. CubeEgress authorizes Host or SNI, then by default resolves an authorized name and connects to an A record on the original port. IP fallback, IPv4 literals, and `common.cube_egress_dns_enabled: false` keep the original destination.
    - **For direct traffic**, creates or updates a NAT session in `egress_sessions` and `ingress_sessions`.
    - **Performs SNAT**: replaces the sandbox source IP and port with an IP from the SNAT pool and a dynamically allocated port, updating L3 and L4 checksums.
    - **Redirects** the rewritten packet to the host NIC.
@@ -227,11 +227,11 @@ Cubelet programs one TCP sentinel per port for domain grants and rules with a do
 - `http` → `0xCE010000` → `:8080`: HTTP Host and request checks.
 - `https` → `0xCE020000` → `:8443`: the stream listener reads SNI to select TLS passthrough or inspection by the internal MITM listener (`127.0.0.1:18443`).
 
-CubeEgress forwards allowed traffic to the original IPv4 address and port without resolving the name again. See [domain grants, rules and IP fallback](../guide/network-policy.md#overlapping-domain-grants-and-rules).
+After authorization, CubeEgress independently resolves the authorized HTTP Host or TLS SNI and connects to an A record on the original port. The proxy reads IPv4 nameservers from its own `/etc/resolv.conf`, or from `CUBE_EGRESS_DNS_RESOLVERS` / `cubeEgress.dnsResolvers` when set. This does not change guest DNS. Successful answers are cached separately for HTTP and stream, for at most the shortest TTL in the chain or 300 seconds. DNS failure returns 502 for HTTP/MITM or closes passthrough; the proxy does not fall back to the guest destination IP. Set `common.cube_egress_dns_enabled: false` on the node to keep the original destination. IP fallback and IPv4 literals always keep the original address. Resolved addresses are not rechecked against the node denylist, `allow_out_ips` or `deny_out_ips`. See [how CubeEgress intercepts](../guide/security-proxy.md#how-it-intercepts) and [domain grants, rules and IP fallback](../guide/network-policy.md#overlapping-domain-grants-and-rules).
 
 ### 6.2 Guest DNS
 
-Guest DNS normally uses NAT under the IP policy. Only domain grants or domain rules (including `*`) trigger automatic TCP and UDP 53 grants for the effective IPv4 resolvers, whether default or custom.
+Guest DNS normally uses NAT under the IP policy. Only domain grants or domain rules (including `*`) trigger automatic TCP and UDP 53 grants for the effective IPv4 resolvers, whether default or custom. CubeEgress uses its own resolvers for upstream selection; guest DNS only chooses the original destination that CubeVS steers.
 
 ---
 
@@ -355,5 +355,5 @@ graph TB
 
 The design rests on two ideas:
 
-- **The kernel selects the path.** eBPF enforces IP policy, steers TCP and handles NAT, sessions and ARP. CubeEgress enforces domain and application policy without learning addresses from guest DNS.
+- **The kernel selects the path.** eBPF enforces IP policy, steers TCP and handles NAT, sessions and ARP. CubeEgress enforces domain and application policy, and by default resolves authorized names itself rather than trusting the guest destination IP.
 - **Each sandbox is isolated end-to-end.** Its own TAP device, its own policy maps, its own sessions -- no shared bridge or switch stands between two sandboxes on the same host.

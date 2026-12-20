@@ -68,7 +68,7 @@ graph LR
     B -->|TC ingress| C["from_cube<br/>(mvmtap.bpf.c)"]
     C -->|直接 SNAT| D["宿主机网卡"]
     C -->|TCP 牵引| P["cube-dev / TPROXY / CubeEgress"]
-    P -->|连接原目的 IPv4 和端口| E
+    P -->|DNS A 记录或原目的 IPv4，<br/>保留原端口| E
     D --> E["外部网络"]
 ```
 
@@ -78,7 +78,7 @@ graph LR
 2. 报文进入 TAP 设备，命中 `from_cube` TC ingress 过滤器。
 3. `from_cube` 检查目标。若为沙箱网关（`169.254.68.5`），过滤器将报文重定向到 `cube-dev`，交给宿主机协议栈处理。
 4. 对于其他目标，`from_cube` 依次执行：
-   - **评估网络策略**：先查全局 Map，再查 `allow_out_v3` 与 `deny_out`（§5–6）。牵引的 TCP 报文交给 `cube-dev` 和 TPROXY，不走直接 NAT。
+   - **评估网络策略**：先查全局 Map，再查 `allow_out_v3` 与 `deny_out`（§5–6）。牵引的 TCP 报文交给 `cube-dev` 和 TPROXY，不走直接 NAT。CubeEgress 先按 Host 或 SNI 授权，默认再自主解析获准域名，使用 A 记录中的 IPv4 地址和原目的端口回源。IP 回退、IPv4 字面量，以及 `common.cube_egress_dns_enabled: false`，沿用原目的地址。
    - **对于直连流量**，在 `egress_sessions` 和 `ingress_sessions` 创建或更新 NAT 会话。
    - **执行 SNAT**：将沙箱源 IP 和端口替换为 SNAT 池中的 IP 及动态分配的端口，同时更新 L3 和 L4 校验和。
    - **重定向**改写后的报文到宿主机网卡。
@@ -227,11 +227,11 @@ CubeVS 按 TCP 端口牵引流量，不再检查 DNS 应答或从中学习 IP �
 - `http` → `0xCE010000` → `:8080`：检查 HTTP Host 和请求。
 - `https` → `0xCE020000` → `:8443`：stream 监听器根据 SNI 选择 TLS 透传或转至内部 MITM 监听器（`127.0.0.1:18443`）解密检查。
 
-CubeEgress 将放行的流量转发至原目的 IPv4 地址和端口，不再自行解析域名。详见[域名放行、规则与 IP 回退](../guide/network-policy.md#域名放行与规则重叠)。
+授权通过后，CubeEgress 自主解析获准的 HTTP Host 或 TLS SNI，使用 A 记录中的 IPv4 地址和原目的端口回源。代理解析器默认取自身 `/etc/resolv.conf` 中的 IPv4 地址；配置了 `CUBE_EGRESS_DNS_RESOLVERS` 或 `cubeEgress.dnsResolvers` 时改用该列表。这不改变沙箱 DNS。HTTP 和 stream 分别缓存成功结果，时长不超过记录链最短 TTL，且最长 300 秒。解析失败时 HTTP/MITM 返回 502，透传关闭连接，不回退到沙箱原目的 IP。节点将 `common.cube_egress_dns_enabled` 设为 `false` 后改用原目的地址。IP 回退和 IPv4 字面量始终沿用原目的地址。解析所得地址不再核对节点黑名单、`allow_out_ips` 或 `deny_out_ips`。详见[拦截链路](../guide/security-proxy.md#拦截链路)和[域名放行、规则与 IP 回退](../guide/network-policy.md#域名放行与规则重叠)。
 
 ### 6.2 沙箱 DNS
 
-沙箱 DNS 通常按 IP 策略走普通 NAT。仅当存在域名放行项或域名规则（含 `*`）时，才自动放行生效的 IPv4 解析器（默认或自定义）的 TCP 和 UDP 53。
+沙箱 DNS 通常按 IP 策略走普通 NAT。仅当存在域名放行项或域名规则（含 `*`）时，才自动放行生效的 IPv4 解析器（默认或自定义）的 TCP 和 UDP 53。CubeEgress 回源使用自己的解析器；沙箱 DNS 只决定 CubeVS 牵引时看到的原目的地址。
 
 ---
 
@@ -354,5 +354,5 @@ graph TB
 
 整个设计建立在两点之上：
 
-- **内核选择转发路径。** eBPF 执行 IP 策略和 TCP 牵引，处理 NAT、会话与 ARP。CubeEgress 执行域名和应用层策略，不从沙箱 DNS 学习地址。
+- **内核选择转发路径。** eBPF 执行 IP 策略和 TCP 牵引，处理 NAT、会话与 ARP。CubeEgress 执行域名和应用层策略，默认自行解析获准域名，不沿用沙箱选出的目的 IP。
 - **每个沙箱端到端隔离。** 各自的 TAP 设备、各自的策略 Map、各自的会话 —— 同一宿主机上的两个沙箱之间没有共享的网桥或交换机。

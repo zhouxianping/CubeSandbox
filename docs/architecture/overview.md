@@ -104,6 +104,7 @@ A **Rust** library providing thin-provisioned volume management with O(1) snapsh
 CubeEgress (OpenResty + Lua) receives selected HTTP and HTTPS connections via TPROXY:
 
 - **Domain filtering** — allow/deny by SNI, host, method, scheme, or path.
+- **Independent DNS** — by default, resolve an authorized Host or SNI and connect to an A record on the original port. IP fallback and IPv4 literals keep the original address.
 - **Credential injection** — append `Authorization` headers so secrets never enter the sandbox.
 - **Access auditing** — proxy decisions can be logged to per-host JSONL audit logs.
 

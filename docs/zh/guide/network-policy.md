@@ -7,7 +7,7 @@ Cube Sandbox 的出网控制是由 **API 校验、模板合并、Cubelet 内置 
 - 用户在 SDK / API 中如何配置出网策略。
 - `allow_out`、`deny_out`、`rules` 如何被合并和下发。
 - CubeVS 在 `from_cube` 方向逐步如何判断、转发、SNAT 或拒绝。
-- 静态端口牵引、CubeEgress 按原目的地址转发和 HTTPS 透传的工作机制。
+- 静态端口牵引、CubeEgress 自主 DNS 解析和 HTTPS 透传的工作机制。
 - 哪些流量会进入 CubeEgress，哪些不会。
 - 常见场景配置示例和排障方法。
 
@@ -25,7 +25,8 @@ flowchart LR
     C -->|allow_out_v3 TCP steering| E[cube-dev]
     E --> F[Host TPROXY :8080/:8443]
     F --> G[CubeEgress]
-    G -->|Original IPv4 and port| H[External service]
+    G -->|Authorized name: DNS A record,<br/>original port| H[External service]
+    G -->|IP fallback or IPv4 Host:<br/>original IPv4 and port| H
     D --> H
 ```
 
@@ -37,7 +38,7 @@ flowchart LR
 | CubeMaster | 将模板里的网络配置和本次创建请求里的网络配置合并，然后调度到 Cubelet 内置 network runtime。 |
 | Cubelet 内置网络运行时 | 校验合并后的策略，写入 TAP 映射表，并向 CubeEgress 同步沙箱策略。 |
 | CubeVS | 执行全局和沙箱 IP 策略，通过 `allow_out_v3` 牵引指定 TCP 流量，处理 NAT 和会话。 |
-| CubeEgress | 根据 HTTP Host 或 HTTPS SNI 选择策略，仅在 `rules` 管辖时解密检查 HTTPS，将放行的流量转发至原目的 IPv4 地址和端口。 |
+| CubeEgress | 根据 HTTP Host 或 HTTPS SNI 选择策略，自主解析获准的域名，仅在 `rules` 管辖时解密检查 HTTPS。 |
 
 一个关键点是：**出站策略的主动判断发生在沙箱流量进入 TAP 后的 `from_cube` 方向**。宿主机网卡上的 `from_world` 方向主要处理已有会话的回包反向 NAT 与端口映射流量；它不是出站 allow/deny 的主判断入口。
 
@@ -117,7 +118,7 @@ network.deny_out exceeds maximum entries: got 8193, max 8192
 当沙箱策略包含域名 `allow_out` 条目或 L7 域名规则（`match.sni` / 域名 `match.host`）时，Cubelet 会为该沙箱实际生效的每个 IPv4 DNS 解析器（平台默认 `common.default_dns_servers` 或沙箱显式指定的自定义 DNS）自动放行 `<resolver>:53:udp` 和 `<resolver>:53:tcp`，并在后续带域名规则的策略替换时继续保留；纯离线或纯 IP 沙箱不会自动开放 53 端口。这些放行项不额外开放其他端口，也不能覆盖全局黑名单。节点开启 `common.global_egress_policy.deny_enabled: true` 后，请确保 `common.global_egress_policy.deny_out` 不覆盖必需的 DNS 解析器地址。旧沙箱请参阅[升级兼容性](#升级兼容性)。
 
 ::: tip 沙箱 `/etc/hosts` 与原目的地址
-模板 `--host` 和 CubeAPI `hosts` 影响沙箱内解析。无论应用使用 DNS、缓存还是 `/etc/hosts`，端口牵引均生效。放行后，CubeEgress 连接应用选择的原目的 IPv4 地址和端口。
+模板 `--host` 和 CubeAPI `hosts` 只影响沙箱内解析，不改变端口牵引。默认情况下，CubeEgress 也必须能独立解析获准的域名。代理解析器的配置见[出网安全代理](./security-proxy.md#拦截链路)。可在计算节点的 `Cubelet/dynamicconf/conf.yaml` 中将 `common.cube_egress_dns_enabled` 设为 `false`，改用沙箱原目的 IP。该设置支持热加载，升级保留原值。IP 回退和 IPv4 字面量请求始终沿用原目的地址。所有路径均保留原目的端口。下文示例均假设开关为默认值 `true`。
 :::
 
 #### 限定端口和协议的条目
@@ -370,10 +371,23 @@ SNAT 会把沙箱内部源地址 `169.254.68.6` 改写为宿主机可路由的 S
 
 ## 静态 L7 端口牵引与 CubeEgress 域名校验
 
-DNS 应答不再产生 IP 授权。无论沙箱是否查询 DNS，CubeVS 都按已安装的策略牵引 TCP 流量。[CubeEgress](./security-proxy.md#拦截链路) 检查 HTTP Host 或 TLS SNI，将放行的流量转发至原目的 IPv4 地址和端口。仅由 `rules` 管辖的 HTTPS 需要 MITM，其他获准的 HTTPS 连接保留端到端 TLS。
+DNS 应答不产生 IP 授权。无论沙箱是否查询 DNS，CubeVS 都按已安装的策略牵引 TCP 流量。[CubeEgress](./security-proxy.md#拦截链路) 自主解析获准的 HTTP Host 或 TLS SNI，使用 A 记录中的 IPv4 地址和原目的端口回源。仅由 `rules` 管辖的 HTTPS 需要 MITM，其他获准的 HTTPS 连接保留端到端 TLS。
 
-::: warning 域名匹配不等于验证目标归属
-CubeEgress 不解析域名，也不验证域名是否解析到目的 IP。即使连接的是无关服务器，客户端也能声明获准的 HTTP `Host` 或 HTTPS 透传 SNI，匹配成功不能证明服务器属于该域名。HTTPS MITM 仍按原始 SNI 校验上游证书。
+```mermaid
+flowchart TD
+    A[CubeEgress authorized] --> B{DNS name?}
+    B -->|IPv4 Host or IP fallback| C[Keep original IPv4]
+    B -->|Domain Host or SNI| D{cube_egress_dns_enabled?}
+    D -->|false| C
+    D -->|true, default| E[Resolve A record]
+    E -->|success| F[Connect resolved IPv4]
+    E -->|failure| G[HTTP/MITM 502 or close passthrough]
+    C --> H[Keep original destination port]
+    F --> H
+```
+
+::: warning IP 策略的作用范围
+CubeVS 对沙箱原目的地址检查 `global_deny_out`。CubeEgress 对自主解析得到的地址不再检查节点黑名单、`allow_out_ips` 或 `deny_out_ips`。请使用可信 DNS 解析器，谨慎限定域名放行范围。HTTPS MITM 仍按原始 SNI 校验上游证书。
 :::
 
 ## 哪些流量会进入 CubeEgress
@@ -406,7 +420,7 @@ rules = [
 2. 沙箱通过普通 UDP/53 NAT 解析 `api.example.com` 并发起 TCP/443 连接。
 3. `from_cube` 命中哨兵，打 mark `0xCE020000` 并重定向到 `cube-dev`。
 4. TPROXY 将连接送至 `:8443`，匹配的 HTTPS 规则选择 `127.0.0.1:18443` 上的 MITM。
-5. CubeEgress 校验 `Host == SNI` 并匹配规则。连接原目的 IPv4 地址的 443 端口后，代理先校验 `api.example.com` 的上游证书，再转发请求。
+5. CubeEgress 校验 `Host == SNI` 并匹配规则，自主解析 `api.example.com`。连接解析所得 IPv4 地址的 443 端口后，代理先校验 `api.example.com` 的上游证书，再转发请求。
 
 ## 常见配置示例
 
@@ -507,7 +521,7 @@ with Sandbox.create(
 
 效果：
 
-- 两个域名放行项共用 `allow_out_v3` 中 TCP/80 和 TCP/443 的哨兵。CubeEgress 检查 HTTP Host 或 TLS SNI，将放行的流量转发至原目的 IPv4 地址和端口。
+- 两个域名放行项共用 `allow_out_v3` 中 TCP/80 和 TCP/443 的哨兵。CubeEgress 自主解析获准的 HTTP Host 或 TLS SNI，保留原目的端口。
 - HTTPS 不解密，直接透传。其他域名被拒绝；未牵引且未另行放行的流量由 deny-all 拒绝。
 
 ### 示例 5：使用 L7 规则限制 HTTP 方法和路径
@@ -542,7 +556,7 @@ with Sandbox.create(
 效果：
 
 - `allow_out_v3` 的 TCP/443 哨兵将 HTTPS 送往 `:8443`，规则要求转到内部 MITM。
-- CubeEgress 校验 SNI、`Host == SNI`、`method` 和 `path` 后，连接原目的 IPv4 地址和端口并校验上游证书。
+- CubeEgress 校验 SNI、`Host == SNI`、`method` 和 `path` 后，使用解析所得 IPv4 地址和原目的端口回源并校验上游证书。
 
 ### 示例 6：拒绝域名
 
@@ -625,7 +639,7 @@ with Sandbox.create(
 | `allow_internet_access=True`，无 `allow_out`/`deny_out`/`rules` | 普通公网 IP | 默认允许，走 NAT。 |
 | `allow_internet_access=False`，无 allow | 任意公网 IP | 被 `0.0.0.0/0` 拒绝。TCP RST，非 TCP drop。 |
 | `allow_internet_access=False` + `allow_out=["1.1.1.1"]` | `1.1.1.1` | 命中静态 `allow_out_v3`，走 NAT。 |
-| `allow_internet_access=False` + `allow_out=["api.example.com"]` | `api.example.com` 的 TCP/80 或 TCP/443 | CubeEgress 检查 Host 或 SNI，将放行的流量转发至原目的地址。 |
+| `allow_internet_access=False` + `allow_out=["api.example.com"]` | `api.example.com` 的 TCP/80 或 TCP/443 | CubeEgress 自主解析获准的 Host 或 SNI，使用原目的端口回源。 |
 | `allow_internet_access=False` + `allow_out=["203.0.113.10:993:tcp"]` | `203.0.113.10` | 只放行 TCP 993，走 NAT。其他端口、UDP 和 ICMP 被拒绝。 |
 | `allow_out=["api.example.com"]` + `api.example.com` 的 HTTPS 规则 | TCP/443 | 双方同级，按 `rules` 判断。路径不匹配则拒绝，不透传。 |
 | `allow_out=["api.example.com"]` + `*.example.com` 的 HTTPS 规则 | `api.example.com:443` | 精确放行优先，在 `:8443` 按 SNI 透传。 |
@@ -734,7 +748,7 @@ sudo cp /tmp/cubelet-conf.yaml.bak /usr/local/services/cubetoolbox/Cubelet/dynam
 
 全局黑名单只由各计算节点 `Cubelet/dynamicconf/conf.yaml` 中的 `common.global_egress_policy` 管理。一键部署（含混合部署）、Helm 和容器环境变量均不接受黑名单覆盖参数。
 
-- **升级、容器重建与完整重装**：一键 `--mode=upgrade`、Kubernetes 升级与容器重建均保留原节点完整策略，不与新包逐字段合并（其中一键 `--mode=upgrade` 会同时保留 `common.default_dns_servers` 与 `common.operator_allow_out`，而 `--mode=install` 会将 `conf.yaml` 重置为打包默认值）。仅在没有旧文件或缺少整个策略块时使用打包默认值（关闭，预填 14 条 IPv4 网段）。已有策略中省略 `deny_out`、设为 `null` 或 `[]` 始终不拦截任何网段。只关闭开关并保留列表时，设置 `deny_enabled: false`。
+- **升级、容器重建与完整重装**：一键 `--mode=upgrade`、Kubernetes 升级与容器重建均保留原节点完整策略，不与新包逐字段合并（其中一键 `--mode=upgrade` 会同时保留 `common.default_dns_servers`、`common.cube_egress_dns_enabled` 与 `common.operator_allow_out`，而 `--mode=install` 会将 `conf.yaml` 重置为打包默认值）。仅在没有旧文件或缺少整个策略块时使用打包默认值（关闭，预填 14 条 IPv4 网段）。已有策略中省略 `deny_out`、设为 `null` 或 `[]` 始终不拦截任何网段。只关闭开关并保留列表时，设置 `deny_enabled: false`。
 - **新节点和节点替换**：Kubernetes 依赖原节点的 toolbox hostPath，直接启动容器也需持久化配置。策略不会跨节点同步。若要求从首个业务沙箱起执行黑名单，请在允许调度前配置并核对 `sudo cubevsmapdump --map global_deny_out`。回退到不支持该功能的旧版本前请单独备份配置。
 - **运维放行列表**：一键部署请直接编辑 `Cubelet/dynamicconf/conf.yaml` 中的 `common.operator_allow_out`（一键 `--mode=upgrade` 会自动保留 `common.global_egress_policy`、`common.default_dns_servers` 与 `common.operator_allow_out`）。直接启动容器支持 `CUBE_SANDBOX_OPERATOR_ALLOW_OUT`（未设置时保留 `conf.yaml` 原值，传入 `""` 或 `"[]"` 清空为 `[]`）。Helm 升级请在 `runtime-values.yaml` 中保留 `cubeNode.operatorAllowOut`，指定新列表即全量替换，使用 `[]` 清空。
 
@@ -745,7 +759,8 @@ sudo cp /tmp/cubelet-conf.yaml.bak /usr/local/services/cubetoolbox/Cubelet/dynam
 1. **先核对 `deny_out` 覆盖范围。** 在新旧 DNS 并存期间，确保 `common.global_egress_policy.deny_out` 未覆盖新旧任一 IPv4 解析器（在配置域名或 L7 域名规则时，Cubelet 会自动将每个沙箱生效的 IPv4 解析器 TCP/UDP 53 写入沙箱 `allow_out_v3`）。
 2. **更新默认 DNS 并重建模板。** 修改各计算节点的 `common.default_dns_servers`，或更新 Helm 的 `cubeNode.dns.sandbox.nameservers`。确认新配置生效后，重建依赖旧平台 DNS 的内存快照模板。要继续继承平台 DNS，构建时不要指定 `--dns`。
 3. **验证并切换业务。** 用新模板创建沙箱，检查 `/etc/resolv.conf` 并实际解析业务域名。验证通过后，将业务切换到新模板，逐步替换仍使用旧 DNS 的沙箱。
-4. **最后下线旧解析器。** 确认不再使用旧模板，且运行中或暂停后可能恢复的沙箱均不再依赖旧 DNS，再下线旧解析器；如需在节点层面显式阻断旧解析器 IP，可将其 `/32` 加入 `common.global_egress_policy.deny_out`。
+4. **单独核对 CubeEgress 解析器。** 沙箱 DNS 与代理解析相互独立。若未设置 `CUBE_EGRESS_DNS_RESOLVERS` / `cubeEgress.dnsResolvers`，确认宿主机或 Pod 的 `/etc/resolv.conf` 仍能解析相同业务域名。解析器变更后需重启 CubeEgress，代理会缓存解析器列表。
+5. **最后下线旧解析器。** 确认不再使用旧模板，且运行中或暂停后可能恢复的沙箱均不再依赖旧 DNS，再下线旧解析器；如需在节点层面显式阻断旧解析器 IP，可将其 `/32` 加入 `common.global_egress_policy.deny_out`。
 
 ## 从 v0.9.0 及之前版本升级（全局黑名单影响与生产升级方案） {#upgrade-from-v0-9-0}
 
@@ -756,6 +771,7 @@ sudo cp /tmp/cubelet-conf.yaml.bak /usr/local/services/cubetoolbox/Cubelet/dynam
 | 维度 | `v0.9.0` 及之前 | 新版本 | 生产影响与注意点 |
 | --- | --- | --- | --- |
 | **沙箱 DNS 授权** | 沙箱配置域名或 L7 域名规则时，Cubelet 将节点默认 DNS 加入沙箱 `allow_out_v3` | 仅域名放行项或域名规则触发对生效 IPv4 解析器（默认或自定义）的 UDP/TCP 53 自动放行 | 开启 `deny_enabled: true` 前，核对 `common.global_egress_policy.deny_out` 不覆盖节点必需访问的解析器 |
+| **CubeEgress 回源选址** | 获准的域名流量转发至沙箱原目的 IPv4 地址和端口 | 默认由 CubeEgress 解析获准的 Host 或 SNI，使用 A 记录地址和原目的端口回源 | CubeEgress 必须能访问自己的 IPv4 解析器，并解析全部获准业务域名。沙箱缓存、`/etc/hosts` 和仅沙箱可见的 DNS 视图不再决定回源 IP |
 | **节点本地 `operator_allow_out`** | `common.operator_allow_out` 支持 IPv4 CIDR 并合入每个沙箱的 `allow_out_v3`（不绕过 L7） | 全新安装与升级均支持；新增 `<ip>[/32]:<port>:tcp\|udp` 和 `<ip>[/32]:icmp` 端口级规则，继续合入沙箱级 `allow_out_v3`（不绕过 L7） | 开启 `deny_enabled: true` 前，确保 `deny_out` 排除必需的 `operator_allow_out` 目标 |
 | **全局黑名单生效时机** | 仅依赖内置非公网网段或沙箱级策略 | 各节点本地 `common.global_egress_policy` 仅对显式配置的 `deny_out` 网段生效（打包 `conf.yaml` 默认预填 14 条 RFC 6890 网段；省略/`null`/`[]` 均为空），并由 `deny_enabled` 控制是否执行（默认 `false`） | 升级期各节点默认不开启黑名单，支持**按单节点金丝雀灰度**热开启，降低全集群一刀切风险 |
 
@@ -802,8 +818,9 @@ sudo cp /tmp/cubelet-conf.yaml.bak /usr/local/services/cubetoolbox/Cubelet/dynam
 若 CubeEgress 启动时记录 `rejecting invalid policy for`，它会撤销对应沙箱的旧授权。对已隔离的版本化策略，重放相同版本不能恢复授权；请通过 Cubelet 下发修正后的完整策略，确保 `revision` 高于被隔离的版本。版本冲突或策略存储故障仍会阻止 CubeEgress 就绪。
 :::
 
-- **节点本地 `operator_allow_out` 与 L7 规则**：一键升级（`--mode=upgrade`）会在覆盖前备份旧 `Cubelet/dynamicconf/conf.yaml` 并自动保留 `common.global_egress_policy`、`common.default_dns_servers` 和 `common.operator_allow_out`（`--mode=install` 会重置为安装包默认值）；Helm 升级请在 values 中保留 `cubeNode.operatorAllowOut`。更精确的 L7 规则仍走 CubeEgress。可按需将原有宽 CIDR 收窄为 `<ip>:<port>:tcp|udp` 或 `<ip>:icmp`。
+- **节点本地 `operator_allow_out` 与 L7 规则**：一键升级（`--mode=upgrade`）会在覆盖前备份旧 `Cubelet/dynamicconf/conf.yaml` 并自动保留 `common.global_egress_policy`、`common.default_dns_servers`、`common.cube_egress_dns_enabled` 和 `common.operator_allow_out`（`--mode=install` 会重置为安装包默认值）；Helm 升级请在 values 中保留 `cubeNode.operatorAllowOut` 和 `cubeEgress.dnsResolvers`。更精确的 L7 规则仍走 CubeEgress。可按需将原有宽 CIDR 收窄为 `<ip>:<port>:tcp|udp` 或 `<ip>:icmp`。
 - **存量沙箱的 DNS 放行**：启动时重放已保存的 IP 授权，迁移时即使移除了最后一个旧域名，解析器授权也可能保留。完整替换时，Cubelet 根据新策略中的域名目标重新计算隐式 UDP/TCP 53 授权，使用 `dnsAllowOutCIDRs` 记录的解析器，列表为空时回退到节点默认 DNS。
+- **升级后的 CubeEgress 解析器**：一键 `--mode=upgrade` 在新 `.env` 仍为安装包默认值时保留 `CUBE_EGRESS_DNS_RESOLVERS`。Helm 仅在升级 values 继续填写时保留 `cubeEgress.dnsResolvers`；省略空列表会让代理回到 Pod DNS。缺少 `common.cube_egress_dns_enabled` 时默认 `true`。域名冒烟必须经 CubeEgress 成功，不能只在沙箱内解析。解析器配置见[拦截链路](./security-proxy.md#拦截链路)。
 - **HostPort 长连接**：`v0.9.0` 及之前版本可以在收到后续流量时重建已超时回收的端口映射会话。新版要求客户端重新建立 TCP 连接，即使 `global_deny_out` 为空也一样。需要长时间保持空闲连接时，请将 TCP keepalive 的首次探测时间和探测间隔设为小于 3 小时，并确保客户端能够断线重连。
 
 ### 生产升级方案（`v0.9.0` 及之前 → 新版本）
@@ -813,12 +830,13 @@ sudo cp /tmp/cubelet-conf.yaml.bak /usr/local/services/cubetoolbox/Cubelet/dynam
 #### 阶段 0：升级前盘点与策略设计（只读，不改动线上）
 
 1. **检查各计算节点旧配置**：
-   - **Kubernetes（Helm）**：备份原 release 的 `values.yaml`，核对 `cubeNode.operatorAllowOut` 及 `cubeNode.dns.sandbox.nameservers`（为空时核对 `followNodeDns` 及各节点实际 `/etc/resolv.conf`）。
-   - **一键部署 / 混合部署计算节点**：核对 `/usr/local/services/cubetoolbox/Cubelet/dynamicconf/conf.yaml` 中的 `common.default_dns_servers` 与 `common.operator_allow_out`。
+   - **Kubernetes（Helm）**：备份原 release 的 `values.yaml`，核对 `cubeNode.operatorAllowOut`、`cubeEgress.dnsResolvers` 及 `cubeNode.dns.sandbox.nameservers`（为空时核对 `followNodeDns` 及各节点实际 `/etc/resolv.conf`）。若 `dnsResolvers` 为空，记录计算 Pod 的 `/etc/resolv.conf`。
+   - **一键部署 / 混合部署计算节点**：核对 `/usr/local/services/cubetoolbox/Cubelet/dynamicconf/conf.yaml` 中的 `common.default_dns_servers`、`common.cube_egress_dns_enabled` 与 `common.operator_allow_out`。同时记录宿主机 `/etc/resolv.conf` 和 `.one-click.env` 中的 `CUBE_EGRESS_DNS_RESOLVERS`。
 2. **合理规划 `deny_out`**：
    - 确保 `deny_out` 覆盖宿主机、云元数据地址（`169.254.169.254/32`）及管控面网段，同时排除必需的 DNS 解析器 IP 及 `operator_allow_out` 共享服务目标；
    - 可按需将 `operator_allow_out` 宽网段收窄为 `<ip>:<port>:tcp|udp` 或 `<ip>:icmp`。
-3. **确认过渡期默认开关**：保持计算节点 `common.global_egress_policy.deny_enabled: false`。
+3. **确认 CubeEgress 能解析获准域名**：在计算节点上向每个 CubeEgress IPv4 解析器查询沙箱将访问的业务域名，包括分视图 DNS 或原先依赖 `/etc/hosts` 的名称。
+4. **确认过渡期默认开关**：保持计算节点 `common.global_egress_policy.deny_enabled: false`。
 
 #### 阶段 1：分批金丝雀 / 蓝绿升级计算节点
 
@@ -832,17 +850,17 @@ sudo cp /tmp/cubelet-conf.yaml.bak /usr/local/services/cubetoolbox/Cubelet/dynam
 3. **单批验收（全部通过后再推进下一批）**：
    - 检查节点健康与就绪：`cubeopscli node list --json` 确认本批节点 `ReportedReady=true`、`Healthy=true`；
    - 检查本机 eBPF Map：`sudo cubevsmapdump --map global_deny_out` 与 `Cubelet/dynamicconf/conf.yaml` 一致；
-   - 实测业务链路：确认离线沙箱没有隐式 DNS 放行项，再添加域名规则验证域名解析及 CubeEgress L7 代理/凭证注入。验证本机 `operator_allow_out` 目标可达，并抽检存量恢复沙箱连通性。
+   - 实测业务链路：确认离线沙箱没有隐式 DNS 放行项，再添加域名规则并从沙箱请求该域名，确认 CubeEgress 完成解析并代理请求。仅在沙箱内解析成功不够。核对本机 `GET /admin/v1/ready` 的 `dns_enabled` 与 `stream_dns_enabled`。验证本机 `operator_allow_out` 目标可达，并抽检存量恢复沙箱连通性。
 
 #### 阶段 2：按节点金丝雀灰度开启黑名单保护与回滚预案
 
-1. **备份配置并核对 `deny_out`**：确认目标节点的 `common.global_egress_policy.deny_out` 未覆盖本节点必需访问的平台 DNS 与 `operator_allow_out` 目标。
+1. **备份配置并核对 `deny_out`**：确认目标节点的 `common.global_egress_policy.deny_out` 未覆盖本节点必需访问的平台 DNS 与 `operator_allow_out` 目标。沙箱 DNS 仍依赖这些放行。CubeEgress 解析查询从宿主机发出，不受 `global_deny_out` 过滤。
 2. **先在 1 台金丝雀节点热开启黑名单**：
    - 在灰度节点的 `Cubelet/dynamicconf/conf.yaml` 中将 `common.global_egress_policy.deny_enabled` 设为 `true`。Kubernetes 请修改宿主机 toolbox 目录下的文件。无需重启 Cubelet。
    - 执行 `sudo cubevsmapdump --map global_deny_out` 核对实际生效条目。
 3. **金丝雀验收通过后扩量至全集群**：
    - 验证沙箱访问受保护目标（如云元数据地址 `169.254.169.254`、宿主机/控制面私网地址）已被拦截；
-   - 验证平台 DNS、公网访问与 `operator_allow_out` 服务保持畅通；
+   - 验证平台 DNS、CubeEgress 域名解析、公网访问与 `operator_allow_out` 服务保持畅通；
    - 确认无误后，分批将其余计算节点开启 `deny_enabled: true`。
 4. **快速回滚**：
    - 将问题节点 `Cubelet/dynamicconf/conf.yaml` 的 `common.global_egress_policy.deny_enabled` 改回 `false`（或恢复备份文件），用 `sudo cubevsmapdump --map global_deny_out` 确认已回滚，无需重启 Cubelet。

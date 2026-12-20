@@ -45,8 +45,41 @@ CubeVS 将[选中的 TCP 连接](./network-policy.md#哪些流量会进入-cubee
 从 `cube-dev` 进入、且未在本机交付的转发报文会被丢弃
 （`filter/FORWARD -i cube-dev -j DROP`）。
 
-CubeEgress 连接原目的 IPv4 地址和端口，不自行解析域名。HTTP `Host` 和透传 SNI
-不能证明目标归属于该域名。HTTPS MITM 按原始 SNI 校验上游证书。
+默认情况下，命中域名放行或由规则允许的域名请求时，CubeEgress 在授权后、注入前解析 HTTP `Host`，
+HTTPS 域名透传则在 stream 阶段解析 SNI。代理使用 A 记录中的 IPv4 地址和原目的端口回源。
+IP 回退和 IPv4 字面量请求沿用原目的地址。HTTPS MITM 仍按原始 SNI 校验上游证书。
+
+代理默认使用自身 `/etc/resolv.conf` 中的 IPv4 解析器。一键部署使用宿主机网络，
+该文件即宿主机 `resolv.conf`。Helm 使用计算 Pod 的文件：默认 `ClusterFirst`，
+`cubeNode.hostNetwork` 为 true 时为 `ClusterFirstWithHostNet`。IPv6 解析器会被忽略。
+若没有剩余的 IPv4 解析器，或覆盖值含非 IPv4 地址，获准的域名请求按失败处理。
+
+覆盖只影响代理解析器，不改变沙箱 DNS 或沙箱 `/etc/resolv.conf`：
+
+- **一键部署**：安装或升级前，在安装包 `.env` 中将 `CUBE_EGRESS_DNS_RESOLVERS`
+  设为逗号分隔的 IPv4 地址。安装脚本写入 `<安装目录>/.one-click.env`。
+  `--mode=upgrade` 会保留未改动的覆盖值。运行中修改时，更新 `.one-click.env`
+  并重启 `cube-sandbox-cube-egress.service`。
+- **Helm**：将 `cubeEgress.dnsResolvers` 设为 IPv4 列表。空列表继续使用 Pod DNS。
+  修改后需重建计算 Pod，`cube-egress` 容器才会读到新环境变量。
+
+CubeEgress 在进程生命周期内缓存解析器列表。宿主机或 Pod 的 `resolv.conf`
+变更要等代理重启后才生效。HTTP 和 stream 分别缓存成功的解析结果，
+缓存时间不超过记录链的最短 TTL，且最长为 300 秒。解析失败时 HTTP/MITM 返回 502，
+HTTPS 透传关闭连接，不回退到沙箱指定的 IP。代理解析从宿主机发出，不使用沙箱 DNS 放行项。
+节点黑名单仍在牵引前检查沙箱原目的地址。
+
+如需在某台计算节点上关闭自主解析，请修改该节点 `Cubelet/dynamicconf/conf.yaml` 中已有的 `common` 段：
+
+```yaml
+common:
+  cube_egress_dns_enabled: false
+```
+
+全新安装和配置项缺失时默认 `true`，升级保留显式配置。Cubelet 热加载后立即下发，并每 10 秒核对一次代理双侧状态。
+可在节点本机查看 `GET /admin/v1/ready` 返回的 `dns_enabled` 和 `stream_dns_enabled`，无需重启或重新下发沙箱策略。
+关闭后，新的 HTTP/MITM 请求和新建 TLS 透传连接不读取代理 DNS 缓存，直接使用沙箱原目的 IP，已建立的隧道不改道。
+Host/SNI 授权和上游 TLS 证书校验仍然生效，但此时仅凭获准的 HTTP Host 无法限定实际回源 IP。
 
 **自定义 TCP 协议必须使用对目标地址未牵引的端口。** IP 放行不会跳过监听器。
 两个监听器都要等客户端先发数据，因此服务端先发数据的协议可能超时，不会自动转为纯 TCP 透传。
@@ -206,9 +239,8 @@ inject 路径的核心价值在于"密钥留在运维侧"：它存在于规则�
 
 ### 安全提醒
 
-明文 HTTP 无法验证对端身份。沙箱可以独立选择目的 IP 和 `Host`。
-即使 `Host` 精确匹配可信域名，CubeEgress 也会把注入的凭证发往沙箱选择的原始目的 IP，
-不检查该地址是否属于这个域名。HTTPS 透传不注入请求头。
+DNS 解析不能验证明文 HTTP 对端的身份。CubeVS 检查沙箱原目的地址；
+代理不会对 DNS 结果再检查节点黑名单或沙箱 IP 放行、拒绝列表。HTTPS 透传不注入请求头。
 
 ::: warning 优先使用 HTTPS
 为注入规则显式指定 `scheme="https"` 和可信的精确域名，让代理校验上游证书。
@@ -379,7 +411,8 @@ SDK 命令使用 envd 单独初始化的环境，具体生命周期见下文。
 | --- | --- | --- |
 | `cert_signer.lua` | `ssl_certificate_by_lua` | 在 stream 接受该 SNI 后，按 SNI 现场签发 leaf 证书 |
 | `init_worker_phase.lua` / `bootstrap.lua` | `init_worker_by_lua`（worker 0）| 启动时从 Cubelet 内置 network runtime 拉取沙箱初始策略 |
-| `access_phase.lua` | `access_by_lua`（`:8080` / `:18443`）| HTTP 策略、MITM 的 `Host == SNI` 校验、歧义路径检查、注入及按原目的地址转发 |
+| `access_phase.lua` | `access_by_lua`（`:8080` / `:18443`）| HTTP 策略、MITM 的 `Host == SNI` 校验、歧义路径检查、上游选择及注入 |
+| `upstream_resolver.lua` | HTTP access / stream preread | 自主解析获准的域名并缓存 A 记录 |
 | `stream_phase.lua` / `passthrough.lua` | `preread_by_lua` / `log_by_lua`（`:8443`）| HTTPS 按 SNI 分流，在签发证书前拒绝被策略拒绝的 MITM SNI，跟踪透传连接并在策略变更时撤销不再允许的连接 |
 | `routing.lua` / `ipv4.lua` | （模块）| 选择规则、域名放行或 IP 回退路径，解析 IPv4 地址和 CIDR |
 | `policy.lua` / `port_scheme.lua` | （模块）| 内存策略存储（`http`/`stream` 独立 shared dict）与 `(port, scheme)` 匹配 |

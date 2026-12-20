@@ -63,9 +63,56 @@ to one of two TPROXY listeners:
 Forwarded packets that arrive on `cube-dev` and are not delivered locally
 are dropped (`filter/FORWARD -i cube-dev -j DROP`).
 
-CubeEgress connects to the original IPv4 address and port without resolving
-the name. HTTP `Host` and passthrough SNI do not authenticate the destination.
-For HTTPS MITM, CubeEgress verifies the upstream certificate against the original SNI.
+By default, for domain grants and allowed rules with a DNS name, CubeEgress resolves
+HTTP `Host` after authorization and before injection, or SNI for HTTPS
+passthrough. It connects to an A record on the original port. IP fallback
+and IPv4 literals keep the original address. HTTPS MITM still verifies
+the upstream certificate against the original SNI.
+
+By default CubeEgress reads IPv4 nameservers from its own `/etc/resolv.conf`.
+One-click runs the proxy with host networking, so that file is the host
+`resolv.conf`. Helm uses the compute Pod file: `ClusterFirst`, or
+`ClusterFirstWithHostNet` when `cubeNode.hostNetwork` is true. IPv6
+nameservers are ignored. If no IPv4 nameserver remains, or an override
+contains a non-IPv4 value, authorized domain requests fail closed.
+
+Override only the proxy resolvers. Guest DNS and sandbox `/etc/resolv.conf`
+stay unchanged:
+
+- **One-click:** set `CUBE_EGRESS_DNS_RESOLVERS` to comma-separated IPv4
+  addresses in the package `.env` before install or upgrade. The installer
+  writes the value to `<install-dir>/.one-click.env`. `--mode=upgrade`
+  keeps an unchanged override. To change it on a running node, update
+  `.one-click.env` and restart `cube-sandbox-cube-egress.service`.
+- **Helm:** set `cubeEgress.dnsResolvers` to an IPv4 list. An empty list
+  keeps Pod DNS. Recreate the compute Pod after changing the list so the
+  `cube-egress` container receives the new environment.
+
+CubeEgress caches the chosen nameserver list for the process lifetime.
+A host or Pod `resolv.conf` change does not take effect until the proxy
+restarts. HTTP and stream cache successful answers separately for at most
+the shortest TTL in the chain or 300 seconds, whichever is less. DNS
+failure returns 502 for HTTP/MITM or closes passthrough, without retrying
+the guest IP. These proxy queries leave from the host, so they do not use
+sandbox DNS grants. The node denylist still applies to the guest's
+original destination before steering.
+
+To change upstream selection on one compute node, edit the existing `common`
+section of `Cubelet/dynamicconf/conf.yaml`:
+
+```yaml
+common:
+  cube_egress_dns_enabled: false
+```
+
+Fresh installs and missing keys default to `true`; upgrades preserve explicit
+values. Cubelet pushes changes on reload and checks both proxy subsystems every
+10 seconds. Check `dns_enabled` and `stream_dns_enabled` in the node-local
+`GET /admin/v1/ready` response. No restart or sandbox policy replacement is needed.
+With `false`, new HTTP/MITM requests and new TLS passthrough connections use
+the guest's original IP without consulting the DNS cache. Existing tunnels
+are not rerouted. Host/SNI authorization and upstream TLS verification remain
+in effect, but an allowed HTTP Host alone no longer determines the upstream IP.
 
 **Custom TCP protocols must use a port that is not steered for the destination address.**
 An IP grant does not bypass the listener. Both listeners wait for client data,
@@ -240,11 +287,9 @@ sandbox's environment, filesystem, or process space.
 
 ### Security notes
 
-Plain HTTP cannot authenticate the peer. The sandbox chooses the destination
-IP independently of `Host`. Even if `Host` exactly matches a trusted domain,
-CubeEgress sends the injected credential to the original destination IP
-without checking that the domain resolves to it. HTTPS passthrough does
-not inject headers.
+DNS resolution does not authenticate a plain HTTP peer. CubeVS checks the
+original destination; the proxy does not apply the node denylist or sandbox
+IP lists to DNS answers. HTTPS passthrough does not inject headers.
 
 ::: warning Prefer HTTPS
 Specify `scheme="https"` and an exact trusted hostname so the proxy verifies
@@ -451,7 +496,8 @@ The proxy modules live under `CubeEgress/lua/`:
 | --- | --- | --- |
 | `cert_signer.lua` | `ssl_certificate_by_lua` | Mints leaf certs for the SNI seen on the wire after stream has accepted that SNI |
 | `init_worker_phase.lua` / `bootstrap.lua` | `init_worker_by_lua` (worker 0) | Pulls initial sandbox policies from Cubelet embedded network runtime |
-| `access_phase.lua` | `access_by_lua` (`:8080` / `:18443`) | HTTP policy, `Host == SNI` for MITM, path-ambiguity checks, injection and original-destination forwarding |
+| `access_phase.lua` | `access_by_lua` (`:8080` / `:18443`) | HTTP policy, `Host == SNI` for MITM, path-ambiguity checks, upstream selection and injection |
+| `upstream_resolver.lua` | HTTP access / stream preread | Resolve authorized names and cache A records |
 | `stream_phase.lua` / `passthrough.lua` | `preread_by_lua` / `log_by_lua` (`:8443`) | Route HTTPS by SNI, refuse a denied MITM SNI before certificate signing, track passthrough connections and revoke them on policy changes |
 | `routing.lua` / `ipv4.lua` | (modules) | Select rules, domain grants or IP fallback; parse IPv4 addresses and CIDRs |
 | `policy.lua` / `port_scheme.lua` | (modules) | In-memory policy store (subsystem-isolated `http`/`stream` shared dicts) and `(port, scheme)` matcher |
