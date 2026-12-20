@@ -21,6 +21,9 @@ source "${SCRIPT_DIR}/common.sh"
 
 require_root
 
+action="${1:-up}"
+[[ "${action}" == up || "${action}" == reconcile ]] || die "usage: $0 [up|reconcile]"
+
 # Validate tuning knobs before anything else so a bad value is always
 # reported as such, regardless of whether an init script is present.
 INGRESS_IFACE="${CUBE_INGRESS_IFACE:-cube-dev}"
@@ -47,12 +50,12 @@ until ip link show dev "${INGRESS_IFACE}" >/dev/null 2>&1; do
   sleep "${POLL_INTERVAL}"
 done
 
-log "${INGRESS_IFACE} present, installing egress rules"
+if [[ "${action}" == up ]]; then log "${INGRESS_IFACE} present, installing egress rules"; fi
 # After INIT_RETRIES failures, exit non-zero so the unit is visibly failed.
 attempt=1
 while true; do
-  if "${INIT_SCRIPT}" up; then
-    log "egress rules installed (attempt ${attempt}/${INIT_RETRIES})"
+  if "${INIT_SCRIPT}" "${action}"; then
+    if [[ "${action}" == up ]]; then log "egress rules installed (attempt ${attempt}/${INIT_RETRIES})"; fi
     exit 0
   else
     # Keep inside `else`: after `fi` this is always 0.

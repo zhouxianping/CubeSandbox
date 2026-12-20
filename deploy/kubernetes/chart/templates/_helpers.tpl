@@ -1231,19 +1231,7 @@ CUBE_SANDBOX_MYSQL_* alone is always assembled as mysql://.
 {{- end -}}
 
 {{- define "cube.egressNetProbeCommand" -}}
-set -e
-iface="${CUBE_INGRESS_IFACE:-cube-dev}"
-table="${CUBE_EGRESS_NET_ROUTE_TABLE:-100}"
-chain="${CUBE_EGRESS_NET_CHAIN:-TRANSPROXY}"
-ip link show "${iface}" >/dev/null
-http_mark=0xce010000
-https_mark=0xce020000
-mark_mask=0xffff0000
-ip rule show | grep -q "fwmark ${http_mark}/${mark_mask} lookup ${table}"
-ip rule show | grep -q "fwmark ${https_mark}/${mark_mask} lookup ${table}"
-ip route show table "${table}" | grep -Eq "local (default|0\\.0\\.0\\.0/0) dev lo"
-iptables -t mangle -S "${chain}" | grep -q "${http_mark}"
-iptables -t mangle -S "${chain}" | grep -q "${https_mark}"
+exec "${CUBE_EGRESS_NET_INIT:-/usr/local/bin/cube-egress-iptables-init.sh}" check
 {{- end -}}
 
 {{- define "cube.secretEnabled" -}}

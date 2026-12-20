@@ -63,7 +63,7 @@ INIT_LOG="${TMP}/init.log"
 run_wrapper() {
     timeout 20 env PATH="${TMP}/bin:/usr/bin:/bin" \
         CUBE_EGRESS_NET_POLL_INTERVAL=1 \
-        "${LAYOUT}/scripts/systemd/cube-egress-net-start.sh"
+        "${LAYOUT}/scripts/systemd/cube-egress-net-start.sh" "$@"
 }
 
 # --- 1: syntax ---------------------------------------------------------------
@@ -155,6 +155,12 @@ run_wrapper 2>"${TMP}/out" || fail "wrapper failed with interface present"
     || fail "init script not run with 'up' (got: $(cat "${INIT_LOG}"))"
 grep -q '^ip link show dev cube-dev$' "${IP_LOG}" \
     || fail "wrapper never probed for cube-dev"
+
+# A timer tick goes through the same bounded wrapper but never forces an up.
+: > "${INIT_LOG}"
+run_wrapper reconcile 2>"${TMP}/out" || fail "reconcile wrapper failed"
+[[ "$(<"${INIT_LOG}")" == "init reconcile" ]] || fail "expected one reconcile, not up"
+if run_wrapper down 2>"${TMP}/out"; then fail "start wrapper accepted down"; fi
 
 # --- 6: core #2141 scenario — absent then present ----------------------------
 # Two failed probes, then success: the wrapper must re-probe and only then
@@ -256,8 +262,8 @@ grep -q '^RemainAfterExit=yes$' "${RECONCILE_SVC}" \
     && fail "reconcile service must NOT set RemainAfterExit=yes (otherwise timer/restart cannot re-run it)"
 grep -q '^BindsTo=cube-sandbox-cube-egress-net\.service$' "${RECONCILE_SVC}" \
     || fail "reconcile service must bind to cube-sandbox-cube-egress-net.service"
-grep -q '^ExecStart=.*cube-egress-net-start\.sh$' "${RECONCILE_SVC}" \
-    || fail "reconcile service must invoke cube-egress-net-start.sh"
+grep -q '^ExecStart=.*cube-egress-net-start\.sh reconcile$' "${RECONCILE_SVC}" \
+    || fail "reconcile service must request drift-only repair"
 grep -q '^OnUnitActiveSec=30s$' "${RECONCILE_TMR}" \
     || fail "reconcile timer must fire every 30s"
 grep -q '^Unit=cube-sandbox-cube-egress-net-reconcile\.service$' "${RECONCILE_TMR}" \

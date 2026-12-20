@@ -55,6 +55,6 @@ while true; do
     log "interface ${INGRESS_IFACE} disappeared; waiting before reapply"
     wait_for_iface
   fi
-  # Idempotent and keeps rules present after node-level firewall reloads.
-  "${INIT_SCRIPT}" up >/dev/null 2>&1 || log "WARN: rule reapply failed; will retry"
+  # Healthy ticks are silent; retain diagnostics for drift and failed repairs.
+  "${INIT_SCRIPT}" reconcile || log "WARN: rule reconciliation failed; will retry"
 done

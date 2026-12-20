@@ -290,6 +290,7 @@ test_quickcheck_checks_egress_net_unit() {
   local path="${ONE_CLICK_DIR}/scripts/one-click/quickcheck.sh"
 
   assert_contains "${path}" "check_unit_active cube-sandbox-cube-egress-net.service"
+  assert_contains "${path}" 'wait_until "CubeEgress network rules not ready" "${net_init}" check'
   assert_contains "${path}" "check_unit_active cube-sandbox-cube-egress.service"
   assert_contains "${path}" 'check_container_ready "${CUBE_SANDBOX_CUBE_EGRESS_CONTAINER:-cube-egress}"'
   assert_contains "${path}" 'check_http "${CUBE_EGRESS_ADMIN_HEALTH_URL}"'

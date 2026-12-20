@@ -371,6 +371,8 @@ quickcheck_main() {
   # unnoticed by the installer.
   check_unit_active cube-sandbox-cube-egress-net.service
   check_unit_active cube-sandbox-cube-egress.service
+  local net_init="${CUBE_EGRESS_NET_INIT:-${TOOLBOX_ROOT}/scripts/cube-egress/cube-egress-iptables-init.sh}"
+  wait_until "CubeEgress network rules not ready" "${net_init}" check
   check_http "${CUBE_EGRESS_ADMIN_HEALTH_URL}"
   # ops-agent ships wherever cubelet does (compute role and all-in-one
   # control); check the unit and its local health endpoint.

@@ -49,18 +49,23 @@ with tempfile.TemporaryDirectory() as directory:
     timer = root / 'timer'
     calls = root / 'iptables.calls'
     executable(root / 'ip', '#!/bin/bash\nexit 0\n')
-    executable(root / 'sleep', '#!/bin/bash\nprintf "%s\\n" "$$" > "$TIMER"\nexec /bin/sleep "$@"\n')
+    # Complete the first interval immediately, then block on the next tick.
+    executable(root / 'sleep', '''#!/bin/bash
+if [[ $(wc -l < "$CALLS") == 1 ]]; then exit 0; fi
+echo "$$" > "$TIMER"
+exec /bin/sleep "$@"
+''')
     egress_init = executable(root / 'iptables-init', '#!/bin/bash\nprintf "%s\\n" "$1" >> "$CALLS"\n')
     egress_env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", TIMER=str(timer), CALLS=str(calls),
                       CUBE_EGRESS_NET_INIT=str(egress_init), CUBE_EGRESS_NET_REAPPLY_INTERVAL_SECONDS='120')
     signal_entrypoint(['bash', str(scripts / 'cube-egress-net-entrypoint.sh')], egress_env, timer.exists)
-    assert calls.read_text().splitlines() == ['up', 'down']
+    assert calls.read_text().splitlines() == ['up', 'reconcile', 'down']
     assert not Path('/proc', timer.read_text().strip()).exists(), 'reapply timer was not reaped'
     timer.unlink()
     calls.unlink()
     signal_entrypoint(['bash', str(scripts / 'cube-egress-net-entrypoint.sh')],
                       dict(egress_env, CUBE_EGRESS_NET_SKIP_TEARDOWN='true'), timer.exists)
-    assert calls.read_text().splitlines() == ['up']
+    assert calls.read_text().splitlines() == ['up', 'reconcile']
     assert not Path('/proc', timer.read_text().strip()).exists(), 'reapply timer was not reaped'
 
     pidfile = root / 'cubelet.pid'

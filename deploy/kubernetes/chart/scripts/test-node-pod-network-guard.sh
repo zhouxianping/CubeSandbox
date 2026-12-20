@@ -90,9 +90,10 @@ for path, cidr, admin in (
                 if f"http://127.0.0.1:{admin}/admin/v1/{endpoint}" not in section:
                     raise SystemExit(f"unexpected {probe} probe: {section}")
         else:
-            marks = set(re.findall(r'[a-z]+_mark=0x[0-9a-f]+', block.replace(r"\n", "\n")))
-            if marks != {"http_mark=0xce010000", "https_mark=0xce020000"}:
-                raise SystemExit(f"unexpected egress network probe marks: {marks}")
+            for probe in ("readiness", "liveness"):
+                section = block.split(f"{probe}Probe:", 1)[1].split("initialDelaySeconds:", 1)[0]
+                if r'exec \"${CUBE_EGRESS_NET_INIT:-/usr/local/bin/cube-egress-iptables-init.sh}\" check' not in section:
+                    raise SystemExit(f"expected shared read-only network {probe} probe: {section}")
 PY_EGRESS
 
 grep -qx '      hostNetwork: false' "$TMP_DIR/base-node.yaml" \
