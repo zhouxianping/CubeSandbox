@@ -351,6 +351,78 @@ main up
 EXPECTED=$'install_forward_drop\ninstall_chain\ninstall_routing\nremove_legacy\nshow_status'
 [[ "$(<"${CALLS}")" == "${EXPECTED}" ]]
 
+# One-click and Kubernetes use the same read-only check and repair plan.
+# Record writes separately so a healthy tick cannot silently rebuild a chain.
+(
+    INGRESS_IFACE=custom-dev
+    TPROXY_ON_IP=172.16.0.1
+    CUBE_L7_MARK_HTTP=65536
+    CUBE_L7_MARK_HTTPS=0x00020000
+    CUBE_L7_MARK_MASK=0xffff0000
+    drift=""
+    require_iface() { [[ "${drift}" != iface ]] || fatal "interface absent"; }
+    iptables() {
+        case "$*" in
+            "-t filter -S FORWARD")
+                if [[ "${drift}" != drop ]]; then echo "-A FORWARD -i custom-dev -j DROP"; fi ;;
+            "-t mangle -S PREROUTING")
+                if [[ "${drift}" != jump ]]; then echo "-A PREROUTING -j TRANSPROXY"; fi ;;
+            "-t mangle -S TRANSPROXY")
+                [[ "${drift}" != read_chain ]] || return 4
+                echo "-N TRANSPROXY"
+                echo "-A TRANSPROXY -j TPROXY"
+                echo "-A TRANSPROXY -j TPROXY"
+                if [[ "${drift}" != tail ]]; then echo "-A TRANSPROXY -j RETURN"; fi ;;
+            "-t mangle -C TRANSPROXY -i custom-dev -p tcp -m mark --mark 65536/0xffff0000 -j TPROXY --on-ip 172.16.0.1 --on-port 8080")
+                [[ "${drift}" != http ]] ;;
+            "-t mangle -C TRANSPROXY -i custom-dev -p tcp -m mark --mark 0x00020000/0xffff0000 -j TPROXY --on-ip 172.16.0.1 --on-port 8443")
+                [[ "${drift}" != https ]] ;;
+            *) echo "unexpected iptables $*" >> "${CALLS}"; return 2 ;;
+        esac
+    }
+    ip() {
+        case "$*" in
+            "rule show")
+                [[ "${drift}" != read_rules ]] || return 1
+                echo "32765: from all fwmark 0x10000/0xffff0000 lookup 100"
+                if [[ "${drift}" != rule ]]; then echo "32764: from all fwmark 0x20000/0xffff0000 lookup 100"; fi
+                if [[ "${drift}" == duplicate ]]; then echo "32763: from all fwmark 0x10000/0xffff0000 lookup 100"; fi ;;
+            "route show table 100")
+                [[ "${drift}" != read_routes ]] || return 2
+                if [[ "${drift}" != route ]]; then echo "local default dev lo scope host"; fi ;;
+            *) echo "unexpected ip $*" >> "${CALLS}"; return 2 ;;
+        esac
+    }
+    install_forward_drop() { echo drop >> "${CALLS}"; drift=""; }
+    install_chain() { echo chain >> "${CALLS}"; drift=""; }
+    install_routing() { echo routing >> "${CALLS}"; drift=""; }
+    : > "${CALLS}"
+    main check
+    main reconcile
+    [[ ! -s "${CALLS}" ]]
+    for drift in iface read_chain read_rules read_routes; do
+        if ( main reconcile ) 2>/dev/null; then echo "ignored ${drift}" >&2; exit 1; fi
+        [[ ! -s "${CALLS}" ]]
+    done
+    for drift in drop jump tail http https rule duplicate route; do
+        case "${drift}" in
+            drop) expected=drop ;;
+            jump|tail|http|https) expected=chain ;;
+            *) expected=routing ;;
+        esac
+        : > "${CALLS}"
+        if main check 2>/dev/null; then echo "missed ${drift} drift" >&2; exit 1; fi
+        [[ ! -s "${CALLS}" ]]
+        main reconcile 2>/dev/null
+        main reconcile
+        [[ "$(<"${CALLS}")" == "${expected}" ]]
+    done
+    # A successful command that did not correct the drift is still a failure.
+    install_chain() { :; }
+    drift=https
+    if ( main reconcile ) 2>/dev/null; then echo "skipped post-repair check" >&2; exit 1; fi
+)
+
 # --- marks validation compares arithmetically, not as strings ----------------
 # Go resolveL7Marks compares uint32 values; the shell check must reject the
 # same mark written in a different notation (hex case variant or decimal),

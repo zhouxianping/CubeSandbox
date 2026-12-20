@@ -18,6 +18,8 @@
 #
 # Usage:
 #   sudo cube-egress-iptables-init.sh up      # install rules
+#   sudo cube-egress-iptables-init.sh check   # read-only network health probe
+#   sudo cube-egress-iptables-init.sh reconcile # repair drift and verify
 #   sudo cube-egress-iptables-init.sh down    # remove rules
 #   sudo cube-egress-iptables-init.sh status  # show installed rules
 #
@@ -128,6 +130,14 @@ install_forward_drop() {
         || fatal "filter/FORWARD drop rule for ${INGRESS_IFACE} missing after install"
 }
 
+# Use the same complete rule specification for installation and probes.
+tproxy_rule() {
+    local op="$1" chain="$2" mark="$3" port="$4"
+    iptables -t mangle "${op}" "${chain}" -i "${INGRESS_IFACE}" -p tcp \
+        -m mark --mark "${mark}/${CUBE_L7_MARK_MASK}" \
+        -j TPROXY --on-ip "${TPROXY_ON_IP}" --on-port "${port}"
+}
+
 # Build the steering rules into a scratch chain and only swap it into the live
 # chain once every rule is verified present. Flushing and rebuilding the live
 # chain in place would be non-atomic: if the second (HTTPS) rule failed after
@@ -144,31 +154,15 @@ install_chain() {
     iptables -t mangle -X "${scratch}" 2>/dev/null || true
     iptables -t mangle -N "${scratch}"
 
-    # HTTP: mvmtap stamps CUBE_L7_MARK_HTTP → steer to nginx HTTP listener.
-    iptables -t mangle -A "${scratch}" \
-        -i "${INGRESS_IFACE}" -p tcp \
-        -m mark --mark "${CUBE_L7_MARK_HTTP}/${CUBE_L7_MARK_MASK}" \
-        -j TPROXY --on-ip "${TPROXY_ON_IP}" --on-port "${TPROXY_PORT_HTTP}"
-
-    # HTTPS: send to stream preread, not directly to the inspection listener.
-    iptables -t mangle -A "${scratch}" \
-        -i "${INGRESS_IFACE}" -p tcp \
-        -m mark --mark "${CUBE_L7_MARK_HTTPS}/${CUBE_L7_MARK_MASK}" \
-        -j TPROXY --on-ip "${TPROXY_ON_IP}" --on-port "${TPROXY_PORT_HTTPS}"
-
+    tproxy_rule -A "${scratch}" "${CUBE_L7_MARK_HTTP}" "${TPROXY_PORT_HTTP}"
+    tproxy_rule -A "${scratch}" "${CUBE_L7_MARK_HTTPS}" "${TPROXY_PORT_HTTPS}"
     iptables -t mangle -A "${scratch}" -j RETURN
 
     # Post-condition: both steering rules must exist before the swap, else
     # a silently dropped rule would fail open for that scheme.
-    iptables -t mangle -C "${scratch}" \
-        -i "${INGRESS_IFACE}" -p tcp \
-        -m mark --mark "${CUBE_L7_MARK_HTTP}/${CUBE_L7_MARK_MASK}" \
-        -j TPROXY --on-ip "${TPROXY_ON_IP}" --on-port "${TPROXY_PORT_HTTP}" \
+    tproxy_rule -C "${scratch}" "${CUBE_L7_MARK_HTTP}" "${TPROXY_PORT_HTTP}" \
         || fatal "HTTP TPROXY rule missing from ${scratch} after build"
-    iptables -t mangle -C "${scratch}" \
-        -i "${INGRESS_IFACE}" -p tcp \
-        -m mark --mark "${CUBE_L7_MARK_HTTPS}/${CUBE_L7_MARK_MASK}" \
-        -j TPROXY --on-ip "${TPROXY_ON_IP}" --on-port "${TPROXY_PORT_HTTPS}" \
+    tproxy_rule -C "${scratch}" "${CUBE_L7_MARK_HTTPS}" "${TPROXY_PORT_HTTPS}" \
         || fatal "HTTPS TPROXY rule missing from ${scratch} after build"
 
     # Swap: detach the previously-live chain from PREROUTING, drop it, rename
@@ -191,10 +185,35 @@ install_chain() {
 # with SIGPIPE, and under pipefail an existing rule reads as missing. A failed
 # listing is an error, not "zero rules", so callers never add on a bad read.
 count_fwmark_rules() {
-    local mark="$1" rules
-    rules="$(ip rule show)" || return 1
-    grep -ciE "fwmark ${mark}/${CUBE_L7_MARK_MASK} lookup ${ROUTE_TABLE}[[:space:]]*$" \
-        <<<"${rules}" || true
+    local mark mask rules
+    # iproute2 prints hex even for decimal overrides, and omits a full mask.
+    printf -v mark '0x%x' "$1"
+    printf -v mask '/0x%x' "${CUBE_L7_MARK_MASK}"
+    if (( CUBE_L7_MARK_MASK == 0xffffffff )); then mask='(/0xffffffff)?'; fi
+    if (( $# == 2 )); then
+        rules="$2"
+    else
+        rules="$(ip rule show)" || return 1
+    fi
+    grep -ciE "from all fwmark ${mark}${mask} lookup ${ROUTE_TABLE}[[:space:]]*$" \
+        <<<"${rules}" || [[ $? == 1 ]]
+}
+
+read_local_routes() {
+    local routes
+    if ! routes="$(LC_ALL=C ip route show table "${ROUTE_TABLE}" 2>&1)"; then
+        # A freshly created netns may not have this routing table yet.
+        [[ "${routes}" == *"FIB table does not exist"* ]] || {
+            log "cannot read route table ${ROUTE_TABLE}: ${routes}"
+            return 1
+        }
+        return 0
+    fi
+    printf '%s\n' "${routes}"
+}
+
+has_local_route() {
+    grep -Eq '^local (default|0\.0\.0\.0/0) dev lo([[:space:]]|$)' <<<"$1"
 }
 
 install_routing() {
@@ -221,12 +240,62 @@ install_routing() {
         done
     done
 
-    # ip route show normalises 0.0.0.0/0 to "default"; match both forms for safety.
-    routes="$(ip route show table "${ROUTE_TABLE}" 2>/dev/null)" || routes=""
-    if ! grep -qF -e "local 0.0.0.0/0 dev lo" -e "local default dev lo" \
-            <<<"${routes}"; then
+    routes="$(read_local_routes)" || fatal "ip route show failed"
+    if ! has_local_route "${routes}"; then
         ip route add local 0.0.0.0/0 dev lo table "${ROUTE_TABLE}"
     fi
+}
+
+# Only a confirmed mismatch should trigger writes. In particular, a failed
+# snapshot (e.g. xtables lock contention) is not an empty ruleset.
+check_chain() {
+    local jumps chain mark port
+    local -a entries
+    jumps="$(iptables -t mangle -S PREROUTING)" || fatal "cannot read mangle/PREROUTING"
+    [[ "$(grep -Fxc -- "-A PREROUTING -j ${CHAIN}" <<<"${jumps}" || true)" == 1 ]] || return 1
+    chain="$(iptables -t mangle -S "${CHAIN}")" || fatal "cannot read mangle/${CHAIN}"
+    mapfile -t entries < <(grep -F -- "-A ${CHAIN} " <<<"${chain}")
+    [[ ${#entries[@]} == 3 && "${entries[2]}" == "-A ${CHAIN} -j RETURN" ]] || return 1
+    for mark in "${CUBE_L7_MARK_HTTP}" "${CUBE_L7_MARK_HTTPS}"; do
+        port="${TPROXY_PORT_HTTP}"
+        if [[ "${mark}" == "${CUBE_L7_MARK_HTTPS}" ]]; then port="${TPROXY_PORT_HTTPS}"; fi
+        tproxy_rule -C "${CHAIN}" "${mark}" "${port}" || {
+            [[ $? == 1 ]] || fatal "cannot check ${CHAIN} mark ${mark}"
+            return 1
+        }
+    done
+}
+
+# Build a repair plan without touching the live network. Both deployment
+# probes and both periodic reconcilers use this same predicate.
+check_network() {
+    local forward rules routes mark count
+    repairs=()
+    forward="$(iptables -t filter -S FORWARD)" || fatal "cannot read filter/FORWARD"
+    if ! grep -Fxq -- "-A FORWARD -i ${INGRESS_IFACE} -j DROP" <<<"${forward}"; then
+        log "missing FORWARD drop for ${INGRESS_IFACE}"
+        repairs+=(install_forward_drop)
+    fi
+    if ! check_chain; then
+        log "unexpected ${CHAIN} rules or PREROUTING jump"
+        repairs+=(install_chain)
+    fi
+    rules="$(ip rule show)" || fatal "ip rule show failed"
+    routes="$(read_local_routes)" || fatal "ip route show failed"
+    if ! has_local_route "${routes}"; then
+        log "missing local default route in table ${ROUTE_TABLE}"
+        repairs+=(install_routing)
+    else
+        for mark in "${CUBE_L7_MARK_HTTP}" "${CUBE_L7_MARK_HTTPS}"; do
+            count="$(count_fwmark_rules "${mark}" "${rules}")" || fatal "cannot count fwmark rules"
+            if (( count != 1 )); then
+                log "expected one fwmark rule for ${mark}, got ${count}"
+                repairs+=(install_routing)
+                break
+            fi
+        done
+    fi
+    (( ${#repairs[@]} == 0 ))
 }
 
 remove_chain() {
@@ -288,8 +357,20 @@ show_status() {
 }
 
 main() {
-    local action="${1:-up}"
+    local action="${1:-up}" repair
+    local -a repairs
     case "${action}" in
+        check|reconcile)
+            require_root
+            require_iface
+            if check_network; then return 0; fi
+            if [[ "${action}" == check ]]; then return 1; fi
+            for repair in "${repairs[@]}"; do
+                "${repair}"
+            done
+            check_network || fatal "egress network still unhealthy after reconciliation"
+            log "egress network repaired"
+            ;;
         up)
             require_root
             require_iface
@@ -312,7 +393,7 @@ main() {
             show_status
             ;;
         *)
-            echo "usage: $0 {up|down|status}" >&2
+            echo "usage: $0 {up|check|reconcile|down|status}" >&2
             exit 2
             ;;
     esac
